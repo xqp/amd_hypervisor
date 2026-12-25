@@ -113,6 +113,18 @@ pub enum Answer {
     /// that the address space the guest's guest loads is seen, and performed as
     /// the processor would have.
     AddressSpace,
+    /// A `#DB` exception intercepted while L0 hardware-breakpoint kprobes are
+    /// armed; L0 checks its slots first and reflects/injects any guest debug
+    /// condition afterwards.
+    KprobeDebug,
+    /// A `MOV DR0..=DR7` read or write intercepted while L0 hardware-breakpoint
+    /// kprobes are armed.
+    KprobeDr {
+        /// Debug register index (`0..=7`).
+        register: u8,
+        /// Whether the move writes the debug register.
+        write: bool,
+    },
     /// This hypervisor's window opened: the guest's guest can be interrupted.
     Window,
 }
@@ -186,6 +198,18 @@ impl Nested {
                 armed: reflects(ExitCode::MWAIT_ARMED),
                 unconditional: reflects(ExitCode::MWAIT),
             }),
+            // Before the guest's own intercept: while L0 hardware-breakpoint
+            // kprobes are armed, L0 inspects `#DB` and `MOV DR0..=DR7` first so
+            // L1 never sees L0's breakpoint hits or addresses.
+            Routed::Decide(code) if self.kprobe.active && code == DEBUG_EXCEPTION => {
+                Answer::KprobeDebug
+            }
+            Routed::Decide(code) if self.kprobe.active && kprobe_dr(code).is_some() => {
+                match kprobe_dr(code) {
+                    Some((register, write)) => Answer::KprobeDr { register, write },
+                    None => return Ok(Owed::Nobody),
+                }
+            }
             Routed::Decide(code) if reflects(code) => return Ok(Owed::Guest),
             // The return this hypervisor intercepted, which it has let
             // through once and goes on to execute.
@@ -364,6 +388,42 @@ fn io_intercepts(
         }
     }
     Ok(false)
+}
+
+/// The exit code of `#DB` (exception vector 1).
+const DEBUG_EXCEPTION: ExitCode = match ExitCode::exception(descriptors::Vector::DEBUG) {
+    Some(code) => code,
+    None => panic!("DEBUG is an exception vector"),
+};
+
+/// Decodes a `MOV DR0..=DR7` read or write exit code into `(register, write)`.
+const fn kprobe_dr(code: ExitCode) -> Option<(u8, bool)> {
+    let bits = code.bits();
+    if bits >= ExitCode::read_debug_register(0).bits()
+        && bits <= ExitCode::read_debug_register(7).bits()
+    {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "offset within DR0..=DR7 is 0..=7"
+        )]
+        Some((
+            (bits - ExitCode::read_debug_register(0).bits()) as u8,
+            false,
+        ))
+    } else if bits >= ExitCode::write_debug_register(0).bits()
+        && bits <= ExitCode::write_debug_register(7).bits()
+    {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "offset within DR0..=DR7 is 0..=7"
+        )]
+        Some((
+            (bits - ExitCode::write_debug_register(0).bits()) as u8,
+            true,
+        ))
+    } else {
+        None
+    }
 }
 
 /// The low half of a register, which is the whole of a register index.

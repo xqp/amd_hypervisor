@@ -3,11 +3,22 @@
 //! answered by the host sleeping in the guest's place, as the guest asked, for
 //! as long as nothing the guest is owed would wake it.
 //!
-//! None of them can be left to run in the guest. What the guest is owed is
-//! decided here and handed over at an entry, and a processor asleep in its
-//! guest is one no entry reaches: an interrupt owed and not yet injected is
-//! not something the hardware wakes a halt, a masked `MWAIT` or an idle state
-//! for, whoever delivers the guest's interrupts.
+//! Whatever is owed the guest is decided here and handed over at an entry, and
+//! a processor asleep in its guest is one no entry reaches: an interrupt owed
+//! and not yet injected is not something the hardware wakes a halt, a masked
+//! `MWAIT` or an idle state for, whoever delivers the guest's interrupts. So a
+//! sleep is answered here wherever something may be owed during it.
+//!
+//! # The monitored waits left to the guest
+//!
+//! Where the host delivers the guest's interrupts and an entry leaves nothing
+//! waiting, nothing can be owed during a wait: whatever arrives later is a
+//! physical interrupt or a peer's, either of which makes the processor leave
+//! the guest, out of the wait as out of any other instruction. [`intercept`]
+//! then lets the guest's `MONITOR` and `MWAIT` run, which spares two exits a
+//! wait and lets a peer's store end it with none. The exit an arrival takes
+//! ends the hardware's monitor, so a wait after it completes at once, as the
+//! architecture allows of every wait.
 //!
 //! # One path, in one order
 //!
@@ -48,13 +59,15 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use ::idle::{Breaks, Monitor, Request, Wait, Watch};
+use avic::Driver;
 use emulate::EmulateError;
+use inject::Injected;
 use log::{trace, warn};
 use memory::{MemoryError, NestedTables};
 use partition::{Addressing, Partition};
 use svm::{CleanBits, exit::IoAccess, intercept::Intercepts2Flags, permissions::IoWidth};
 use vcpu::{BlockId, Flow, Vcpu};
-use vlapic::HostSource;
+use vlapic::{HostSource, Nomination};
 
 use crate::{
     cpuid::low,
@@ -65,9 +78,9 @@ use crate::{
 
 /// Intercepts the guest's `MONITOR` and `MWAIT` — and with them `MONITORX`
 /// and `MWAITX`, which exit through the same two — so that every one of its
-/// waits is answered here.
+/// waits is answered here until [`intercept`] lets one run.
 ///
-/// The unconditional wait intercept alone: the guest's `MONITOR` never arms
+/// The unconditional wait intercept alone: an intercepted `MONITOR` never arms
 /// the processor's own monitor, so the conditional one would never be taken.
 pub(crate) fn arm(vcpu: &mut Vcpu) {
     let control = vcpu.primary_control_mut();
@@ -75,6 +88,55 @@ pub(crate) fn arm(vcpu: &mut Vcpu) {
         .intercept_2
         .with_flags(Intercepts2Flags::MONITOR | Intercepts2Flags::MWAIT);
     vcpu.soil_block(BlockId::Primary, CleanBits::INTERCEPTS);
+}
+
+/// Whether the entry being made leaves nothing for the guest to be woken for
+/// that only another entry could give it, `driver` delivering its interrupts:
+/// its controller nominated nothing, nothing was `injected` ahead of something
+/// else, and nothing else is `owed`.
+///
+/// Never where the hardware delivers: what its own doorbell does to a waiting
+/// processor is not relied on.
+pub(crate) fn nothing_waits(
+    driver: Driver,
+    nomination: Nomination,
+    injected: Injected,
+    owed: bool,
+) -> bool {
+    driver == Driver::Software
+        && nomination.deliverable.is_none()
+        && nomination.blocked.is_none()
+        && injected == Injected::Nothing
+        && !owed
+}
+
+/// Selects whether the guest's monitored waits exit, for the entry about to be
+/// made of the guest itself.
+///
+/// `unawaited` is [`nothing_waits`]' answer, and `bounded` whether a deadline
+/// bounds the run: without one a long wait would be a processor the crash
+/// watchdog hears nothing from. They always exit where the guest's sleeps are
+/// time the TPM of the hypervisor's own runs in.
+///
+/// A wait let run finds the monitor the guest armed without an exit, so the
+/// one `monitor` remembers is forgotten: a later wait that exits must not
+/// sleep on a line the guest has since stopped watching.
+pub(crate) fn intercept(vcpu: &mut Vcpu, monitor: &mut Monitor, unawaited: bool, bounded: bool) {
+    let waits = Intercepts2Flags::MONITOR | Intercepts2Flags::MWAIT;
+    let runs = unawaited && bounded && !config::vtpm();
+    if runs {
+        monitor.disarm();
+    }
+    let control = vcpu.primary_control_mut();
+    let selected = if runs {
+        control.intercept_2.without_flags(waits)
+    } else {
+        control.intercept_2.with_flags(waits)
+    };
+    if selected != control.intercept_2 {
+        control.intercept_2 = selected;
+        vcpu.soil_block(BlockId::Primary, CleanBits::INTERCEPTS);
+    }
 }
 
 /// A sleep of the guest's, its instruction completed and the sleep not yet
@@ -299,6 +361,10 @@ fn sleep(vcpu: &Vcpu, wait: &Wait<'_>, wakeable: impl Fn() -> bool) {
         return;
     }
     trace!("exits: the guest sleeps with nothing to take; sleeping in its place");
+    // The processor is about to idle in the guest's place, so the preemption
+    // backstop must come off: it is there to bound a running guest, not to
+    // wake a sleeping one every quantum. The next guest entry sets it again.
+    let _ = vlapic::preempt_off();
     usb::halt(vcpu, wait, &over);
     if kept {
         let _ = vlapic::set_host_deadline(HostSource::Wait, None);
@@ -347,11 +413,44 @@ fn deposit(rax: u64, width: IoWidth, value: u32) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    //! How a port read lands in the accumulator.
+    //! How a port read lands in the accumulator, and which entries leave the
+    //! guest's waits to it.
 
+    use avic::Driver;
+    use descriptors::Vector;
+    use inject::Injected;
     use svm::permissions::IoWidth;
+    use vlapic::Nomination;
 
-    use super::deposit;
+    use super::{deposit, nothing_waits};
+
+    #[test]
+    fn waits_run_only_where_software_delivers_and_nothing_is_left_over() {
+        let none = Nomination::default();
+        let software = Driver::Software;
+        assert!(nothing_waits(software, none, Injected::Nothing, false));
+        assert!(!nothing_waits(software, none, Injected::Nothing, true));
+        assert!(!nothing_waits(
+            Driver::Hardware,
+            none,
+            Injected::Nothing,
+            false
+        ));
+        assert!(!nothing_waits(software, none, Injected::Nmi, false));
+        let vector = Some(Vector::new(0x30));
+        for held in [
+            Nomination {
+                deliverable: vector,
+                ..none
+            },
+            Nomination {
+                blocked: vector,
+                ..none
+            },
+        ] {
+            assert!(!nothing_waits(software, held, Injected::Nothing, false));
+        }
+    }
 
     #[test]
     fn a_read_replaces_its_own_width_and_a_doubleword_clears_above_it() {

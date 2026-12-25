@@ -33,6 +33,7 @@ crash = { workspace = true }
 amdgpu = { workspace = true }
 descriptors = { workspace = true }
 dimm = { workspace = true }
+dsn = { workspace = true }
 emulate = { workspace = true }
 exits = { workspace = true }
 handoff = { workspace = true }
@@ -76,6 +77,8 @@ vtpm = { workspace = true, optional = true }
 # guest is given it: one the controllers raised for the layer's own events is
 # consumed. Only in the image that takes them over.
 xhci = { workspace = true, optional = true }
+# Guest-invisible live hypervisor overlay over QEMU Bochs VGA and AMD DCN.
+overlay = { workspace = true, optional = true }
 x86_64 = { workspace = true }
 
 [features]
@@ -96,9 +99,71 @@ quiet = ["serial/quiet"]
 # starts drawing.
 efifb = ["serial/efifb"]
 
-# Lets the guest run guests of its own: the extension is shown to it, and the
-# identifiers and memory its guests need are set aside at bring-up.
-nested = ["config/nested", "paging/nested"]
+# Minimal nested-SVM support: lets the guest run guests of its own without
+# advertising optional nested extensions.
+# On its own it is too little for KVM as the guest's hypervisor, which needs
+# `nested-npt` or `nested-next-rip` beside it.
+nested-base = ["config/nested-base", "paging/nested"]
+
+# Advertises nested paging (NPT) for the guest's guests and sets aside the
+# frames to compose their tables.
+nested-npt = ["nested-base", "config/nested-npt"]
+
+# Advertises guest-mode execute trap (GMET) on composed nested page tables.
+nested-gmet = ["nested-npt", "config/nested-gmet"]
+
+# Advertises supervisor shadow-stack checks on composed nested page tables.
+nested-sss = ["nested-npt", "config/nested-sss"]
+
+# Advertises next-RIP save on intercepted instructions for the guest's guests.
+# KVM needs it wherever it runs without nested paging: it then intercepts
+# INVPCID, which its own decoder does not know, so without the saved address it
+# cannot step over the instruction and stops its guest with an emulation failure.
+nested-next-rip = ["nested-base", "config/nested-next-rip"]
+
+# Advertises LBR virtualization for the guest's guests.
+nested-lbr = ["nested-base", "config/nested-lbr"]
+
+# Advertises VMCB clean bits for the guest's guests.
+nested-vmcb-clean = ["nested-base", "config/nested-vmcb-clean"]
+
+# Advertises per-ASID TLB flushes for the guest's guests.
+nested-flush-by-asid = ["nested-base", "config/nested-flush-by-asid"]
+
+# Advertises decode assists for the guest's guests.
+nested-decode-assists = ["nested-base", "config/nested-decode-assists"]
+
+# Advertises the PAUSE intercept filter for the guest's guests.
+nested-pause-filter = ["nested-base", "config/nested-pause-filter"]
+
+# Advertises the PAUSE intercept filter threshold for the guest's guests.
+nested-pause-filter-threshold = ["nested-pause-filter", "config/nested-pause-filter-threshold"]
+
+# Advertises virtual GIF for the guest's guests.
+nested-vgif = ["nested-base", "config/nested-vgif"]
+
+# Advertises virtual NMI for the guest's guests.
+nested-vnmi = ["nested-base", "config/nested-vnmi"]
+
+# Lets the guest run guests of its own with every supported nested extension:
+# the extension is shown to it, and the identifiers and memory its guests need
+# are set aside at bring-up.
+nested = [
+    "nested-base",
+    "nested-npt",
+    "nested-gmet",
+    "nested-sss",
+    "nested-next-rip",
+    "nested-lbr",
+    "nested-vmcb-clean",
+    "nested-flush-by-asid",
+    "nested-decode-assists",
+    "nested-pause-filter",
+    "nested-pause-filter-threshold",
+    "nested-vgif",
+    "nested-vnmi",
+    "config/nested",
+]
 
 # Gives the guest a TPM 2.0 of the hypervisor's own, in place of the machine's.
 vtpm = ["config/vtpm", "dep:vtpm", "exits/vtpm"]
@@ -106,6 +171,10 @@ vtpm = ["config/vtpm", "dep:vtpm", "exits/vtpm"]
 # Takes over the machine's xHCI host controllers, so that input can be injected
 # into what the guest sees of its USB devices.
 xhci = ["config/xhci", "dep:xhci", "exits/xhci"]
+
+# Renders a guest-invisible live hypervisor overlay over QEMU Bochs VGA or
+# AMD DCN display engines.
+overlay = ["config/overlay", "dep:overlay", "exits/overlay"]
 
 # Disables SMBus/DIMM spoofing, retaining native controller access and the
 # original SPD and SMBIOS memory-device serials.
@@ -134,6 +203,7 @@ no-crash = [
     "config/no-crash",
     "crash/no-crash",
     "dimm/no-crash",
+    "dsn/no-crash",
     "emulate/no-crash",
     "exits/no-crash",
     "idle/no-crash",

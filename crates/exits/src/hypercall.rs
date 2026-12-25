@@ -57,13 +57,13 @@ use descriptors::Vector;
 use hypercall::{
     ABSENT, Answer, ApicDump, Arguments, Avic, AvicFlags, BANK_SLOTS, ClockSource, Command,
     DebtKind, Decoded, Dump, DumpHeader, Emulated, EmulatedFlags, Exits, GuestFlags, Header,
-    Hypercalls, InjectBlock, InjectEvent, InjectResult, LOGICAL_ENTRIES, LVT_ENTRIES,
-    MACHINE_CODES, MAX_EVENTS, MAX_PROCESSES, MachineDump, MachinePresent, Memory, Mode,
-    NESTED_CODES, NestedBlock, NestedCounts, NestedDump, NestedExits, NestedFormat, NestedGuest,
-    NestedPresent, NestedSlot, NtosDump, NtosLayout, NtosLevel, NtosPresent, NtosProcess,
-    NtosTracking, PAGE_BYTES, PHYSICAL_ENTRIES, Present, Real, RealFlags, Request, SOURCES,
-    SPARSE_CODES, STATUSES, SlotFlags, SourceState, SparseCount, Startup, Status, Time, TimeFlags,
-    TimerMode, UNKNOWN, VtpmDump, VtpmPresent, Wire, XhciDump, XhciList,
+    Hypercalls, InjectBlock, InjectEvent, InjectResult, KprobeDump, KprobeInstall, LOGICAL_ENTRIES,
+    LVT_ENTRIES, MACHINE_CODES, MAX_EVENTS, MAX_PROCESSES, MachineDump, MachinePresent, Memory,
+    Mode, NESTED_CODES, NestedBlock, NestedCounts, NestedDump, NestedExits, NestedFormat,
+    NestedGuest, NestedPresent, NestedSlot, NtosDump, NtosLayout, NtosLevel, NtosPresent,
+    NtosProcess, NtosTracking, PAGE_BYTES, PHYSICAL_ENTRIES, Present, Real, RealFlags, Request,
+    SOURCES, SPARSE_CODES, STATUSES, SlotFlags, SourceState, SparseCount, Startup, Status, Time,
+    TimeFlags, TimerMode, UNKNOWN, VtpmDump, VtpmPresent, Wire, XhciDump, XhciList,
 };
 use log::trace;
 use memory::{Linear, NestedTables, Viewed, Written};
@@ -194,6 +194,9 @@ fn serve(
         Command::NTOS_TRACK => ntos_track(vcpu, partition, tables, sources, request),
         Command::NTOS_UNTRACK => ntos_untrack(vcpu, partition, tables, request),
         Command::NTOS_DUMP => ntos_dump(vcpu, partition, tables, request),
+        Command::KPROBE_INSTALL => kprobe_install(vcpu, partition, tables, request),
+        Command::KPROBE_CLEAR => kprobe_clear(vcpu, partition, tables, request),
+        Command::KPROBE_DUMP => kprobe_dump(vcpu, partition, tables, request),
         Command::STOP => stop(vcpu, partition, sources.nested),
         #[cfg(not(feature = "no-crash"))]
         Command::HANG => {
@@ -1089,6 +1092,78 @@ fn xhci_dump(
         size_of::<XhciDump>(),
         |buffer| buffer.dump(&dump),
     )
+}
+
+/// Installs or updates a hardware-breakpoint kernel-function intercept.
+fn kprobe_install(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    request: Request,
+) -> Status {
+    let Some(input) = request.input else {
+        return Status::BadArgument;
+    };
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<KprobeDump>(),
+        |buffer| {
+            let mut bytes = [0; size_of::<KprobeInstall>()];
+            buffer.fetch(input.address, &mut bytes)?;
+            let spec = KprobeInstall::from_wire(&bytes);
+            ::kprobe::install(&spec).map_err(|error| match error {
+                ::kprobe::InstallError::Invalid => Status::BadArgument,
+                ::kprobe::InstallError::Full => Status::NotReady,
+            })?;
+            write_kprobe_dump(vcpu, buffer)
+        },
+    )
+}
+
+/// Clears all installed hardware-breakpoint kernel-function intercepts.
+fn kprobe_clear(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    request: Request,
+) -> Status {
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<KprobeDump>(),
+        |buffer| {
+            ::kprobe::clear();
+            write_kprobe_dump(vcpu, buffer)
+        },
+    )
+}
+
+/// Snapshots all hardware-breakpoint kernel-function intercepts and counters.
+fn kprobe_dump(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    request: Request,
+) -> Status {
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<KprobeDump>(),
+        |buffer| write_kprobe_dump(vcpu, buffer),
+    )
+}
+
+fn write_kprobe_dump(vcpu: &Vcpu, buffer: &Buffer<'_>) -> Result<(), Status> {
+    let mut dump = ::kprobe::dump(0, 0, 0, 0);
+    dump.header = dump_header::<KprobeDump>(vcpu, dump.header.present);
+    buffer.dump(&dump)
 }
 
 /// Tells [`ntos`] where the guest's kernel keeps its structures, and writes the

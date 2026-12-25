@@ -975,10 +975,10 @@ fn ordinary_run(partition: &Partition, gpa: PhysAddr) -> Result<Option<PhysAddr>
 /// Reads `into.len()` bytes of the guest's memory from `gpa` a page at a time,
 /// each page the way the guest's own access would read it.
 fn read_pages(partition: &Partition, gpa: PhysAddr, into: &mut [u8]) -> Result<(), NestedError> {
-    let mut at = gpa;
-    for piece in into.chunks_mut(PAGE_BYTES) {
-        read(partition, at, piece)?;
-        at += PAGE_BYTES as u64;
+    // Only the address of a page that is read is ever formed: the one past the
+    // last can lie beyond the widest physical address, where forming it panics.
+    for (piece, offset) in into.chunks_mut(PAGE_BYTES).zip((0..).step_by(PAGE_BYTES)) {
+        read(partition, gpa + offset, piece)?;
     }
     Ok(())
 }

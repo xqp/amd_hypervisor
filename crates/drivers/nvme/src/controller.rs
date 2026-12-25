@@ -39,6 +39,7 @@ use crate::{
     NvmeError,
     command::{self, Identified},
     identify,
+    iommu::Translator,
     regs::{self, Aqa, Cap, Cc, PAGE},
 };
 
@@ -76,6 +77,9 @@ pub(crate) struct Controller {
     doorbells: Mapping,
     /// How far apart two queues' doorbells are.
     stride: u64,
+    /// Translates this controller's DMA addresses through the AMD IOMMU when
+    /// active, or passes guest physical addresses through unchanged.
+    translator: Translator,
     /// Everything a write can change.
     admin: Mutex<Admin>,
 }
@@ -95,6 +99,7 @@ impl Controller {
         partition: &'static Partition,
         space: &mut AddressSpace,
         function: &Function,
+        translator: Translator,
     ) -> Result<&'static Self, NvmeError> {
         let base = function.bars()[0]
             .memory_base()
@@ -135,6 +140,7 @@ impl Controller {
             extent,
             doorbells,
             stride,
+            translator,
             admin: Mutex::new(Admin::new()),
         })))
     }
@@ -178,40 +184,7 @@ impl Controller {
     /// admin queues were configured as.
     fn configured(&self, offset: u64, width: Width, value: u64) {
         let mut admin = self.admin.lock();
-        match regs::named(offset) {
-            regs::Named::Configuration => {
-                admin.enable(Cc::from(low_double(value)).enabled());
-            }
-            regs::Named::SubsystemReset => {
-                // A subsystem reset takes the controller down without the
-                // enable ever falling, so the shadow learns of it here or
-                // never. What it resets to is a disabled controller.
-                admin.reset();
-                admin.enabled = false;
-            }
-            regs::Named::Attributes => {
-                // Only a whole dword names both queues' depths; a narrower
-                // write names part of one, and the specification has
-                // nothing to say about what that means, so the shadow keeps
-                // the last whole word it saw.
-                if width == Width::Long {
-                    let attributes = Aqa::from(low_double(value));
-                    info!(
-                        "nvme: the admin queues are {} submissions by {} completions deep",
-                        attributes.submissions(),
-                        attributes.completions()
-                    );
-                    admin.attributes(attributes);
-                }
-            }
-            regs::Named::SubmissionBase { within } => {
-                admin.submission_base(within, width, value);
-            }
-            regs::Named::CompletionBase { within } => {
-                admin.completion_base(within, width, value);
-            }
-            regs::Named::Other => {}
-        }
+        admin.configure(offset, width, value);
     }
 
     /// What becomes of a doorbell write: every one but the admin submission
@@ -286,17 +259,34 @@ impl Controller {
         let (base, entries) = (submission.base, submission.entries);
         for step in 0..announced(from, tail, entries) {
             let at = (u32::from(from) + step) % u32::from(entries);
-            let where_ = base + u64::from(at) * command::SUBMISSION;
-            let mut entry = [0; 64];
-            if let Err(error) = self
-                .partition
-                .with_physical(|physical| physical.read(where_, &mut entry))
-            {
+            let Some(iova) = queue_entry(base, at, command::SUBMISSION) else {
                 warn!(
-                    "nvme: an admin submission could not be read at {where_:?}: {error}; the \
-                     commands from it pass unwatched"
+                    "nvme: an admin submission address left physical memory at {base:?} + {at}; \
+                     the commands from it pass unwatched"
                 );
                 break;
+            };
+            let mut entry = [0; 64];
+            let read = self.partition.with_physical(|physical| {
+                let where_ = self.translator.translate(&physical, iova.as_u64());
+                where_.map(|where_| physical.read(where_, &mut entry))
+            });
+            match read {
+                Some(Ok(())) => {}
+                Some(Err(error)) => {
+                    warn!(
+                        "nvme: an admin submission could not be read at {iova:?}: {error}; the \
+                         commands from it pass unwatched"
+                    );
+                    break;
+                }
+                None => {
+                    warn!(
+                        "nvme: an admin submission IOVA {iova:?} could not be translated; the \
+                         commands from it pass unwatched"
+                    );
+                    break;
+                }
             }
             if let command::Admin::Identify(identify) = command::admin(&entry) {
                 info!(
@@ -358,7 +348,22 @@ impl Controller {
         let mut scanned = 0_u16;
         self.partition.with_physical(|physical| {
             while scanned < entries {
-                let where_ = base + u64::from(along) * command::COMPLETION;
+                let Some(iova) = queue_entry(base, u32::from(along), command::COMPLETION) else {
+                    warn!(
+                        "nvme: an admin completion address left physical memory at {base:?} + \
+                         {along}; the answers awaiting it pass unwatched"
+                    );
+                    admin.abandoned();
+                    return;
+                };
+                let Some(where_) = self.translator.translate(&physical, iova.as_u64()) else {
+                    warn!(
+                        "nvme: an admin completion IOVA {iova:?} could not be translated; \
+                         the answers awaiting it pass unwatched"
+                    );
+                    admin.abandoned();
+                    return;
+                };
                 let mut entry = [0; 16];
                 if let Err(error) = physical.read(where_, &mut entry) {
                     warn!(
@@ -387,8 +392,17 @@ impl Controller {
                 if let Some(pending) = held {
                     if completion.succeeded {
                         match pending.what {
-                            Identified::Controller => pending.response.controller(&physical),
-                            Identified::Namespace => pending.response.namespace(&physical),
+                            Identified::Controller => {
+                                pending.response.controller(&physical, self.translator);
+                            }
+                            Identified::Namespace => {
+                                pending.response.namespace(&physical, self.translator);
+                            }
+                            Identified::NamespaceDescriptors => {
+                                pending
+                                    .response
+                                    .namespace_descriptors(&physical, self.translator);
+                            }
                         }
                     } else {
                         warn!(
@@ -434,6 +448,14 @@ fn announced(from: u16, tail: u16, entries: u16) -> u32 {
     }
     let (from, tail) = (u32::from(from), u32::from(tail) % u32::from(entries));
     (u32::from(entries) + tail - from) % u32::from(entries)
+}
+
+/// The physical address of entry `index` in a queue at `base`, or `None` if
+/// the sum leaves the physical address space.
+fn queue_entry(base: PhysAddr, index: u32, stride: u64) -> Option<PhysAddr> {
+    base.as_u64()
+        .checked_add(u64::from(index) * stride)
+        .and_then(|address| PhysAddr::try_new(address).ok())
 }
 
 /// The position after `along` in a queue of `entries` positions, and whether
@@ -490,6 +512,57 @@ impl Admin {
             phase: true,
             pending: [None; PENDING],
             stragglers: [None; PENDING],
+        }
+    }
+
+    /// Applies a register write to the admin shadow, splitting a 64-bit write
+    /// that spans an 8-byte-aligned pair of 32-bit registers into its halves.
+    fn configure(&mut self, offset: u64, width: Width, value: u64) {
+        if width == Width::Quad && regs::is_dword_pair(offset) {
+            self.configure_register(offset, Width::Long, value & 0xffff_ffff);
+            self.configure_register(offset + 4, Width::Long, value >> 32);
+        } else {
+            self.configure_register(offset, width, value);
+        }
+    }
+
+    /// Applies one register write that lies within a single register.
+    fn configure_register(&mut self, offset: u64, width: Width, value: u64) {
+        match regs::named(offset) {
+            regs::Named::Configuration => {
+                self.enable(Cc::from(low_double(value)).enabled());
+            }
+            regs::Named::SubsystemReset => {
+                // Only writing `"NVMe"` (`0x4e56_4d65`) triggers an NVM
+                // subsystem reset (`NVMe` 2.0 §3.1.3.7); any other value is a
+                // no-op on hardware.
+                if width == Width::Long && low_double(value) == regs::NSSR_MAGIC {
+                    self.reset();
+                    self.enabled = false;
+                }
+            }
+            regs::Named::Attributes => {
+                // Only a whole dword names both queues' depths; a narrower
+                // write names part of one, and the specification has
+                // nothing to say about what that means, so the shadow keeps
+                // the last whole word it saw.
+                if width == Width::Long {
+                    let attributes = Aqa::from(low_double(value));
+                    info!(
+                        "nvme: the admin queues are {} submissions by {} completions deep",
+                        attributes.submissions(),
+                        attributes.completions()
+                    );
+                    self.attributes(attributes);
+                }
+            }
+            regs::Named::SubmissionBase { within } => {
+                self.submission_base(within, width, value);
+            }
+            regs::Named::CompletionBase { within } => {
+                self.completion_base(within, width, value);
+            }
+            regs::Named::Other => {}
         }
     }
 
@@ -869,8 +942,11 @@ mod tests {
     use emulate::Width;
     use x86_64::PhysAddr;
 
-    use super::{Admin, Half, Queue, advanced, announced};
-    use crate::{command::Identified, regs::Aqa};
+    use super::{Admin, Half, Queue, advanced, announced, queue_entry};
+    use crate::{
+        command::Identified,
+        regs::{Aqa, NSSR_MAGIC},
+    };
 
     /// The admin state of a configured controller: two queues, both empty.
     fn configured() -> Admin {
@@ -1132,6 +1208,42 @@ mod tests {
     fn a_queue_masks_its_base_to_the_page() {
         let queue = Queue::at(0x2_0abc, 4).unwrap();
         assert_eq!(queue.base, PhysAddr::new(0x2_0000));
+    }
+
+    #[test]
+    fn a_queue_entry_past_physical_memory_returns_none() {
+        let top_page = PhysAddr::new(0x000f_ffff_ffff_f000);
+        assert_eq!(queue_entry(top_page, 0, 64), Some(top_page));
+        assert_eq!(queue_entry(top_page, 64, 64), None);
+        assert_eq!(queue_entry(top_page, 256, 16), None);
+    }
+
+    #[test]
+    fn subsystem_reset_requires_the_magic_value() {
+        let mut admin = configured();
+        admin.enable(true);
+        admin.configure(0x20, Width::Long, 0x1234_5678);
+        assert!(admin.submission.is_some());
+        assert!(admin.enabled);
+        admin.configure(0x20, Width::Long, u64::from(NSSR_MAGIC));
+        assert_eq!(admin.submission, None);
+        assert!(!admin.enabled);
+    }
+
+    #[test]
+    fn a_quad_write_across_dword_pairs_reaches_both_halves() {
+        let mut admin = configured();
+        admin.enable(true);
+        // 64-bit write at 0x10 covers INTMC (low) and CC (high, EN = 0).
+        admin.configure(0x10, Width::Quad, 0x0000_0000_ffff_ffff);
+        assert_eq!(admin.submission, None);
+        assert!(!admin.enabled);
+
+        // 64-bit write at 0x20 covers NSSR (low, magic) and AQA (high).
+        let combined = (0x0003_0007_u64 << 32) | u64::from(NSSR_MAGIC);
+        admin.configure(0x20, Width::Quad, combined);
+        assert_eq!(admin.attributes.map(Aqa::submissions), Some(8));
+        assert_eq!(admin.attributes.map(Aqa::completions), Some(4));
     }
 
     /// One identify of the controller, held by `cid`.

@@ -1245,12 +1245,36 @@ impl Npt {
         gpa: PhysAddr,
         frame: PhysAddr,
     ) -> Result<Change, NptError> {
-        let page = Range::new(gpa, chunk::FRAME_SIZE)?;
+        self.back_range(frames, gpa, frame, chunk::FRAME_SIZE)
+    }
+
+    /// Backs a contiguous guest physical range `[gpa, gpa + bytes)` with
+    /// contiguous hypervisor frames starting at `frame`, using a single map
+    /// entry.
+    ///
+    /// # Errors
+    ///
+    /// [`NptError`] if `gpa` or `bytes` is not page-aligned, the range
+    /// overlaps an existing mapping, or the map is full.
+    pub fn back_range(
+        &self,
+        frames: &mut Frames,
+        gpa: PhysAddr,
+        frame: PhysAddr,
+        bytes: u64,
+    ) -> Result<Change, NptError> {
+        let range = Range::new(gpa, bytes)?;
         self.exclusively(|map| {
-            // Recorded before it is described, for the reason a sunk page is: the
-            // map is what a fault consults.
-            map.back(gpa, frame)?;
-            Ok(owed(self.interpose(map, frames, gpa)?, page))
+            map.back_range(range, frame)?;
+            let mut change = Change::None;
+            let mut offset = 0;
+            while offset < bytes {
+                let page_gpa = PhysAddr::new(gpa.as_u64() + offset);
+                let page = Range::new(page_gpa, chunk::FRAME_SIZE)?;
+                change = change.and(owed(self.interpose(map, frames, page_gpa)?, page));
+                offset += chunk::FRAME_SIZE;
+            }
+            Ok(change)
         })
     }
 

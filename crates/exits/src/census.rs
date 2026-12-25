@@ -5,7 +5,10 @@
 //! leaves through a polled UART register, and on a virtualized machine each of
 //! those port accesses is itself a world switch. A guest reporting every exit
 //! is a guest that never runs. So nothing is written per exit — the reasons are
-//! counted, and one summary goes out every [`Census::INTERVAL`] exits.
+//! counted, and one summary goes out after [`Census::INTERVAL`] exits — but no
+//! more than one every [`Census::PERIOD`], because a busy guest gets through
+//! that many exits many times a second on every processor, and the summaries
+//! alone would then keep the port and its machine-wide lock occupied.
 //!
 //! What the summary is for is telling apart the three ways a guest stops
 //! getting anywhere, which look identical from outside: one reason repeating
@@ -14,6 +17,8 @@
 //! slow; and silence — no summary at all — is a guest that has stopped taking
 //! exits, which is the one case the counters cannot describe and their absence
 //! can.
+
+use core::time::Duration;
 
 use log::{Level, LevelFilter, STATIC_MAX_LEVEL, info, log_enabled};
 use svm::{ExitCode, avic::IpiFailure};
@@ -46,6 +51,9 @@ pub(crate) struct Census {
     wakes: Wakes,
     /// Exits counted since the last summary.
     counted: u64,
+    /// The uptime at which the last summary was due, or `None` before the
+    /// first.
+    summarized: Option<Duration>,
     /// Exits counted since this processor entered its guest.
     lifetime: u64,
 }
@@ -166,10 +174,15 @@ impl Census {
         LevelFilter::Info | LevelFilter::Debug | LevelFilter::Trace
     );
 
-    /// Exits between summaries. Large enough that the summary itself is not
-    /// what the guest is spending its time on, small enough that a guest which
-    /// is stuck says so within seconds.
+    /// The fewest exits a summary covers, and how many go by between looks at
+    /// whether one is due. Small enough that a guest which is stuck says so
+    /// within seconds.
     const INTERVAL: u64 = 2_000;
+
+    /// The least time between two summaries of one processor. Long enough that
+    /// writing them is not what the guest is spending its time on, however
+    /// often it exits.
+    const PERIOD: Duration = Duration::from_secs(5);
 
     /// How many reasons one summary names, most frequent first. A guest that is
     /// stuck repeats one or two; the rest of the distribution is noise.
@@ -203,6 +216,7 @@ impl Census {
                 rings: 0,
             },
             counted: 0,
+            summarized: None,
             lifetime: 0,
         }
     }
@@ -215,7 +229,7 @@ impl Census {
     /// that is not moving.
     pub(crate) fn record(&mut self, vcpu: &Vcpu) {
         let code = vcpu.primary_control().exit_code;
-        if self.count(code) {
+        if self.count(code) && self.due(uptime()) {
             if log_enabled!(Level::Info) {
                 self.summarize(vcpu);
             }
@@ -267,7 +281,20 @@ impl Census {
         }
     }
 
-    /// Counts one exit, answering whether the diagnostic window is complete.
+    /// Whether [`Census::PERIOD`] has gone by at `now` since a summary was last
+    /// due, noting that one is if so. Without a clock one always is.
+    fn due(&mut self, now: Option<Duration>) -> bool {
+        if let (Some(last), Some(now)) = (self.summarized, now)
+            && now.saturating_sub(last) < Self::PERIOD
+        {
+            return false;
+        }
+        self.summarized = now;
+        true
+    }
+
+    /// Counts one exit, answering whether the diagnostic window has grown by
+    /// another [`Census::INTERVAL`].
     fn count(&mut self, code: ExitCode) -> bool {
         self.lifetime_codes.count(code);
         self.lifetime = self.lifetime.saturating_add(1);
@@ -276,7 +303,7 @@ impl Census {
         }
         self.codes.count(code);
         self.counted = self.counted.saturating_add(1);
-        self.counted >= Self::INTERVAL
+        self.counted.is_multiple_of(Self::INTERVAL)
     }
 
     /// Writes one summary. Called only when its log target is enabled, so
@@ -389,10 +416,17 @@ impl Census {
     }
 }
 
+/// How long the clock has been running, or `None` before there is one.
+fn uptime() -> Option<Duration> {
+    clock::now().map(|now| Duration::from_nanos(now.nanos()))
+}
+
 #[cfg(test)]
 mod tests {
     //! Lifetime counting, static window policy, diagnostic buckets and wake
     //! differences without entering a guest.
+
+    use core::time::Duration;
 
     use svm::{ExitCode, avic::IpiFailure};
     use vlapic::Wakes;
@@ -461,6 +495,19 @@ mod tests {
             assert!(census.codes.sparse().is_empty());
             assert!(census.codes.dense().iter().all(|&count| count == 0));
         }
+    }
+
+    #[test]
+    fn a_summary_is_due_at_most_once_a_period_and_always_without_a_clock() {
+        let mut census = Census::new();
+        let start = Duration::from_secs(1);
+        assert!(census.due(Some(start)));
+        assert!(!census.due(Some(start)));
+        assert!(!census.due(Some(start + Census::PERIOD / 2)));
+        assert!(census.due(Some(start + Census::PERIOD)));
+        assert!(!census.due(Some(start + Census::PERIOD)));
+        assert!(census.due(None));
+        assert!(census.due(None));
     }
 
     #[test]

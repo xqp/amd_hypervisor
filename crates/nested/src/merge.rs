@@ -104,6 +104,8 @@ pub struct Context {
     /// Whether this hypervisor follows the address spaces the guest's guest
     /// loads.
     pub address_spaces: AddressSpaces,
+    /// Whether L0 hardware-breakpoint kprobes are armed for the guest's guest.
+    pub kprobe: bool,
     /// What the processor keeps for the guest's guest out of its block.
     pub virtualized: Virtualized,
     /// Whether the processor keeps the block's branch records apart from this
@@ -277,6 +279,7 @@ fn intercepts(
         Inputs::ADDRESS_SPACES,
         context.address_spaces == AddressSpaces::Followed,
     );
+    inputs.set(Inputs::KPROBE, context.kprobe);
     inputs.set(Inputs::IO_PORTS, context.maps.l0_io);
     let composed = route::compose(control.intercept_bitmap(), inputs);
     if vmcb02.intercept_bitmap() != composed.intercepts {
@@ -512,6 +515,7 @@ mod tests {
         pause_filter: SvmFeatures::PAUSE_FILTER.union(SvmFeatures::PAUSE_FILTER_THRESHOLD),
         clear_rap: true,
         address_spaces: AddressSpaces::Native,
+        kprobe: false,
         virtualized: Virtualized::empty(),
         branch_records: false,
     };

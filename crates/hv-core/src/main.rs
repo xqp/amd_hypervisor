@@ -53,12 +53,12 @@ use clock::{Clock, Wall};
 use crash::{Cause, Context};
 use descriptors::{Descriptors, Interrupt, Tables, Vector, halt};
 use exits::{Boot, Exits};
-use handoff::{Handoff, HandoffError};
+use handoff::{Handoff, HandoffError, OFFER_SECTION, Offer, Switches};
 use log::{error, info, trace, warn};
 use nested::Nested;
 use npt::{Change, Exposure};
 use paging::{AddressSpace, Existing, PagingError, chunk};
-use partition::Partition;
+use partition::{NestedSupport, Partition};
 use pci::Pci;
 use portal::Portal;
 use processor::SvmFeatures;
@@ -110,6 +110,20 @@ static PARTITION: Once<Partition> = Once::new();
 /// the guest's own guests may never reach unless the guest asked for that.
 static L0_MSRS: Once<[u8; MSRPM_BYTES]> = Once::new();
 
+/// What the loader can offer to boot this image without, for it to read out of
+/// the image's file.
+#[used]
+#[unsafe(link_section = ".pulzar")]
+static OFFER: Offer = Offer::new(config::OFFERED);
+
+const _: () = {
+    // The attribute above takes a literal only.
+    assert!(
+        matches!(OFFER_SECTION.as_bytes(), b".pulzar"),
+        "the offer is not in the section the loader looks for it in"
+    );
+};
+
 /// Entry point, reached either by the loader's jump or by firmware starting
 /// this image as an application.
 ///
@@ -150,6 +164,8 @@ extern "efiapi" fn efi_main(argument: *const c_void) -> Status {
             halt()
         }
     };
+    // Before bring-up, because every step of it may ask what this boot goes with.
+    config::choose(Switches::from_bits_truncate(handoff.switches));
     match bring_up(handoff) {
         // `bring_up` only ever returns by failing; its success type is
         // uninhabited.
@@ -265,10 +281,10 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     vlapic::claim_processor(here, Joining::Running)?;
     // Beside the controllers and for the same reason: every processor's
     // counters must have somewhere to be before the first of them is claimed.
-    // Not where the image leaves the counters to the guest as they are, and
+    // Not where the counters are left to the guest as they are, and
     // then nothing is ever claimed and every question asked of them is
     // answered with nothing.
-    if config::PMU {
+    if config::pmu() {
         pmu::install()?;
     }
 
@@ -299,7 +315,7 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     // Kept here rather than published until the machine's namespace has said
     // which ports enter its idle states, because those are intercepted in the
     // same permission map and the map is fixed once a processor can reach it.
-    let mut partition = Partition::establish(&mut space, avic_tables, config::NESTED)?;
+    let mut partition = Partition::establish(&mut space, avic_tables, nested_support())?;
     memory_identity::intercept(&mut partition, pci);
     let portal = Portal::place(space.direct_map(), handoff)?;
     // Every description of the guest's memory made here answers with what it
@@ -353,6 +369,7 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
         }
     };
     owed = owed.and(smbios_owed);
+    owed = owed.and(dsn::interpose(&mut space, &partition, pci));
     partition.barrier(owed)?;
 
     // The last use of the address space as a value. From here it belongs to the
@@ -384,7 +401,7 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     // wake it — and the namespace is what names those ports. A machine whose
     // namespace did not load still has its instruction-entered states, which
     // are intercepted whatever firmware says.
-    publish_idle_states(&mut partition, &acpi, described.is_ok());
+    prepare_partition(&mut partition, &acpi, described.is_ok(), pci, handoff)?;
     let partition = PARTITION.call_once(|| partition);
     partition.describe("core");
     let (mut vcpu, nested) = paging::with(virtualize)??;
@@ -445,6 +462,19 @@ fn install_crash_report(space: &mut AddressSpace, pci: &'static Pci, handoff: &H
     }
 }
 
+/// Publishes the machine's idle states and installs the live overlay when
+/// enabled.
+fn prepare_partition(
+    partition: &mut Partition,
+    acpi: &Acpi,
+    described: bool,
+    pci: &'static Pci,
+    handoff: &Handoff,
+) -> Result<(), CoreError> {
+    publish_idle_states(partition, acpi, described);
+    install_overlay(pci, partition, handoff)
+}
+
 /// Publishes the machine's idle states as its namespace describes them — none
 /// where `described` says the namespace did not load — and intercepts the
 /// ports among them in `partition`'s permission map.
@@ -460,14 +490,45 @@ fn publish_idle_states(partition: &mut Partition, acpi: &Acpi, described: bool) 
     }
 }
 
+/// Installs the guest-invisible live hypervisor overlay when built with the
+/// `overlay` feature.
+#[cfg(feature = "overlay")]
+fn install_overlay(
+    pci: &'static Pci,
+    partition: &mut Partition,
+    handoff: &Handoff,
+) -> Result<(), CoreError> {
+    paging::with(|space| {
+        overlay::install(space, pci.topology(), partition, &handoff.framebuffer);
+    })?;
+    Ok(())
+}
+
+/// No-op when the image is built without the `overlay` feature.
+#[cfg(not(feature = "overlay"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches the `overlay`-enabled signature so `bring_up` stays uniform"
+)]
+fn install_overlay(
+    _pci: &'static Pci,
+    _partition: &mut Partition,
+    _handoff: &Handoff,
+) -> Result<(), CoreError> {
+    Ok(())
+}
+
 /// Starts the TPM of the hypervisor's own, its guest loaded and its TPM
 /// powered on.
 ///
 /// Not fatal. The machine's guest runs without the TPM if it does not start,
 /// keeping the machine's own, and why is worth a record rather than a refusal
-/// to boot.
+/// to boot. Nothing in a boot that chose to go without it.
 #[cfg(feature = "vtpm")]
 fn start_tpm(space: &mut AddressSpace, vcpu: &Vcpu) {
+    if !config::vtpm() {
+        return;
+    }
     let window = space.direct_map();
     // SAFETY: `virtualize` enabled extended state on this processor, which it
     // does in every image built with the TPM.
@@ -747,7 +808,7 @@ fn virtualize(space: &mut AddressSpace) -> Result<(Vcpu, Option<Nested>), CoreEr
     // Before this processor first enters a guest. The TPM's own guest runs on
     // a processor in the guest's place, and the guest's vector state is set
     // aside around it with instructions that fault until this is done.
-    if config::VTPM {
+    if config::vtpm() {
         vcpu::xstate::enable();
     }
     // SAFETY: this processor has installed its descriptor tables and attached,
@@ -761,7 +822,7 @@ fn virtualize(space: &mut AddressSpace) -> Result<(Vcpu, Option<Nested>), CoreEr
     #[cfg(not(feature = "no-crash"))]
     crash::watchdog::attach(&mut vcpu);
     // Before the first entry: from here on the counters count only the guest.
-    if config::PMU {
+    if config::pmu() {
         pmu::claim();
     }
     vcpu.primary_control_mut().intercept_1 |= Intercepts1::CPUID | Intercepts1::INVLPGA;
@@ -791,24 +852,84 @@ fn virtualize(space: &mut AddressSpace) -> Result<(Vcpu, Option<Nested>), CoreEr
     // processor can do that for the guest without an exit it is asked to, and
     // the two instructions stay intercepted for as long as the guest has not
     // enabled the extension — the guest's share of it moves them from there.
-    if config::NESTED
+    if config::nested()
         && processor::svm()
             .is_some_and(|svm| svm.features.contains(SvmFeatures::VMSAVE_VIRTUALIZATION))
     {
         let control = vcpu.primary_control_mut();
         control.virtualization_control = control.virtualization_control.with_vmsave_vmload(true);
     }
-    let nested = config::NESTED
+    let nested = config::nested()
         .then(|| {
             let l0_msrs = L0_MSRS.call_once(|| {
                 let mut map = [0; MSRPM_BYTES];
                 vcpu::guest_permissions(&mut map, answered_msrs());
                 map
             });
-            Nested::new(partition, &mut vcpu, space.frames(), window, l0_msrs)
+            Nested::new(
+                partition,
+                &mut vcpu,
+                space.frames(),
+                window,
+                l0_msrs,
+                nested_features(),
+            )
         })
         .transpose()?;
     Ok((vcpu, nested))
+}
+
+/// What nested virtualization support this boot asks the partition to reserve.
+fn nested_support() -> NestedSupport {
+    if !config::nested() {
+        NestedSupport::Disabled
+    } else if config::NESTED_NPT {
+        NestedSupport::Composed
+    } else {
+        NestedSupport::Base
+    }
+}
+
+/// The nested-SVM extensions compiled into this image.
+const fn nested_features() -> SvmFeatures {
+    let mut features = SvmFeatures::empty();
+    if config::NESTED_NPT {
+        features = features.union(SvmFeatures::NESTED_PAGING);
+    }
+    if config::NESTED_GMET {
+        features = features.union(SvmFeatures::GUEST_MODE_EXECUTE_TRAP);
+    }
+    if config::NESTED_SSS {
+        features = features.union(SvmFeatures::SUPERVISOR_SHADOW_STACK);
+    }
+    if config::NESTED_NEXT_RIP {
+        features = features.union(SvmFeatures::NEXT_RIP);
+    }
+    if config::NESTED_LBR {
+        features = features.union(SvmFeatures::LBR_VIRTUALIZATION);
+    }
+    if config::NESTED_VMCB_CLEAN {
+        features = features.union(SvmFeatures::VMCB_CLEAN);
+    }
+    if config::NESTED_FLUSH_BY_ASID {
+        features = features.union(SvmFeatures::FLUSH_BY_ASID);
+    }
+    if config::NESTED_DECODE_ASSISTS {
+        features = features.union(SvmFeatures::DECODE_ASSISTS);
+    }
+    if config::NESTED_PAUSE_FILTER {
+        features = features.union(SvmFeatures::PAUSE_FILTER);
+    }
+    if config::NESTED_PAUSE_FILTER_THRESHOLD {
+        features = features.union(SvmFeatures::PAUSE_FILTER_THRESHOLD);
+    }
+    if config::NESTED_VGIF {
+        features = features.union(SvmFeatures::VGIF);
+    }
+    if config::NESTED_VNMI {
+        features = features.union(SvmFeatures::VNMI);
+    }
+    features
 }
 
 /// The registers the guest is answered for here, which its own block
@@ -827,7 +948,7 @@ fn virtualize(space: &mut AddressSpace) -> Result<(Vcpu, Option<Nested>), CoreEr
 fn answered_msrs() -> impl Iterator<Item = u32> {
     vlapic::intercepted()
         .chain(exits::mtrr::intercepted())
-        .chain(config::PMU.then(pmu::intercepted).into_iter().flatten())
+        .chain(config::pmu().then(pmu::intercepted).into_iter().flatten())
 }
 
 /// Puts the state firmware was running with into a virtual processor, with the
@@ -950,6 +1071,11 @@ fn announce(handoff: &Handoff) {
         handoff.memory_map_entries, handoff.memory_map, handoff.top_of_ram
     );
     info!("core: acpi root pointer at {:#x}", handoff.acpi_rsdp);
+    info!(
+        "core: this boot goes with {:?} of {:?}",
+        Switches::from_bits_truncate(handoff.switches) & config::OFFERED,
+        config::OFFERED
+    );
     match (handoff.boot_wall_nanos != 0).then(|| Wall::from_nanos(handoff.boot_wall_nanos)) {
         Some(wall) => info!("core: firmware's clock read {wall} during the loader"),
         None => info!("core: the loader got no wall-clock time from firmware"),

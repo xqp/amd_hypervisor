@@ -12,11 +12,14 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
+pub mod console;
+
+use alloc::{string::ToString, vec::Vec};
 
 use clock::{Civil, Wall};
 use log::{info, warn};
-use paging::Ram;
+use menu::{Guest, Kind, Saved};
+use paging::{Ram, as_usize};
 use uefi::{
     Guid, Handle, Status,
     boot::{
@@ -28,7 +31,7 @@ use uefi::{
     proto::{
         BootPolicy,
         console::gop::{GraphicsOutput, PixelFormat},
-        device_path::{DevicePath, build},
+        device_path::{DevicePath, DevicePathNodeEnum, build, media::PartitionSignature},
         loaded_image::LoadedImage,
         media::{
             file::{File, FileAttribute, FileMode, RegularFile},
@@ -41,7 +44,6 @@ use uefi::{
 use x86_64::PhysAddr;
 
 use crate::{
-    bytes,
     error::{Context, LoaderError},
     wide,
 };
@@ -54,8 +56,29 @@ use crate::{
 /// under the path this names.
 const IMAGE_PATH: &uefi::CStr16 = cstr16!("\\pulzar.efi");
 
-/// UEFI path of the image the initial guest starts.
-const GUEST_IMAGE_PATH: &uefi::CStr16 = cstr16!("\\EFI\\Microsoft\\Boot\\bootmgfw.efi");
+/// Path of the boot menu's choices on the boot volume, beside the image.
+const SETTINGS_PATH: &uefi::CStr16 = cstr16!("\\pulzar.cfg");
+
+/// Bytes of that file that are read. It takes a couple of hundred.
+const SETTINGS_BYTES: usize = 4096;
+
+/// The guest this loader starts where nobody chose one.
+pub const BUILT_FOR: Kind = if cfg!(feature = "windows-guest") {
+    Kind::Windows
+} else if cfg!(feature = "cachyos-guest") {
+    Kind::Limine
+} else {
+    Kind::Ubuntu
+};
+
+/// UEFI path of the image that starts a guest of `kind`.
+const fn guest_path(kind: Kind) -> &'static uefi::CStr16 {
+    match kind {
+        Kind::Windows => cstr16!("\\EFI\\Microsoft\\Boot\\bootmgfw.efi"),
+        Kind::Ubuntu => cstr16!("\\EFI\\ubuntu\\shimx64.efi"),
+        Kind::Limine => cstr16!("\\EFI\\limine\\limine_x64.efi"),
+    }
+}
 
 /// The loader's own image, as firmware describes it.
 ///
@@ -82,41 +105,154 @@ pub struct GuestImage {
     pub handle: Handle,
 }
 
-/// Finds the guest image and asks firmware to load it.
+/// A guest this machine has, and where.
+#[derive(Clone, Copy, Debug)]
+pub struct Found {
+    /// Which guest it is.
+    pub guest: Guest,
+    /// The volume its image is on.
+    volume: Handle,
+}
+
+/// Finds every guest this loader knows how to start.
 ///
-/// The path is searched on every Simple File System volume because firmware
-/// gives their handles no meaningful order. More than one match is refused: a
+/// Every Simple File System volume is searched, because firmware gives their
+/// handles no meaningful order. For the same reason nothing is chosen here: a
 /// boot decision made from handle order would not be reproducible.
 ///
 /// # Errors
 ///
-/// [`LoaderError::GuestImageMissing`] if no volume contains the configured
-/// path, [`LoaderError::GuestImageAmbiguous`] if several do, or a firmware
-/// error from protocol opening or image loading.
-pub fn load_guest() -> Result<GuestImage, LoaderError> {
-    let mut selected = None;
-    for handle in
-        boot::find_handles::<SimpleFileSystem>().context("enumerate filesystem volumes")?
-    {
-        if !contains_guest(handle)? {
-            continue;
-        }
-        if selected.replace(handle).is_some() {
-            return Err(LoaderError::GuestImageAmbiguous);
+/// [`LoaderError::Firmware`] if the volumes cannot be listed or one of them
+/// cannot be searched.
+pub fn find_guests() -> Result<Vec<Found>, LoaderError> {
+    let volumes =
+        boot::find_handles::<SimpleFileSystem>().context("enumerate filesystem volumes")?;
+    let mut found = Vec::new();
+    for kind in Kind::ALL {
+        for &volume in &volumes {
+            if contains_guest(volume, kind)? {
+                let partition = partition_of(volume);
+                let guest = Guest { kind, partition };
+                info!("loader: found the guest {guest}");
+                found.push(Found { guest, volume });
+            }
         }
     }
-    let volume = selected.ok_or(LoaderError::GuestImageMissing)?;
+    Ok(found)
+}
+
+/// Asks firmware to load the image of `found`.
+///
+/// # Errors
+///
+/// [`LoaderError::GuestPath`] if its path cannot be put together, or
+/// [`LoaderError::Firmware`] if firmware will not load it.
+pub fn load_guest(found: &Found) -> Result<GuestImage, LoaderError> {
+    info!("loader: loading the guest {}", found.guest);
     Ok(GuestImage {
-        handle: load_from(volume)?,
+        handle: load_from(found)?,
     })
 }
 
-/// Whether `volume` contains the configured guest image.
+/// The identifier of the partition `volume` is, where it is one of a GUID
+/// partition table's.
+fn partition_of(volume: Handle) -> Option<Guid> {
+    // SAFETY: as in `contains_guest`: whatever `volume` publishes stays
+    // installed for the whole boot-services phase, and this `ScopedProtocol`
+    // is gone when the function returns.
+    let device = unsafe {
+        boot::open_protocol::<DevicePath>(
+            OpenProtocolParams {
+                handle: volume,
+                agent: boot::image_handle(),
+                controller: None,
+            },
+            OpenProtocolAttributes::GetProtocol,
+        )
+    }
+    .ok()?;
+    device.node_iter().find_map(|node| match node.as_enum() {
+        Ok(DevicePathNodeEnum::MediaHardDrive(partition)) => {
+            match partition.partition_signature() {
+                PartitionSignature::Guid(guid) => Some(guid),
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+}
+
+/// What the boot menu was last told, or nothing where it never was.
+///
+/// # Errors
+///
+/// [`LoaderError::Firmware`] if there is a file and it cannot be read.
+pub fn read_settings() -> Result<Saved, LoaderError> {
+    let mut volume = boot::get_image_file_system(boot::image_handle())
+        .context("open the boot volume for the boot menu's settings")?;
+    let mut root = volume
+        .open_volume()
+        .context("open the boot volume's root directory for the boot menu's settings")?;
+    let handle = match root.open(SETTINGS_PATH, FileMode::Read, FileAttribute::empty()) {
+        Ok(handle) => handle,
+        Err(error) if error.status() == Status::NOT_FOUND => return Ok(Saved::default()),
+        Err(error) => return Err(error).context("open the boot menu's settings"),
+    };
+    let mut file = handle
+        .into_regular_file()
+        .ok_or(LoaderError::SettingsUnreadable)?;
+    let mut bytes = alloc::vec![0; SETTINGS_BYTES];
+    let read = file
+        .read(&mut bytes)
+        .context("read the boot menu's settings")?;
+    // A full buffer is a file that may go on, whose last line may be half one.
+    let text = (read < bytes.len())
+        .then(|| str::from_utf8(&bytes[..read]).ok())
+        .flatten()
+        .ok_or(LoaderError::SettingsUnreadable)?;
+    Ok(Saved::parse(text))
+}
+
+/// Keeps `saved` for the next boot, in place of what was there.
+///
+/// # Errors
+///
+/// [`LoaderError::Firmware`] if the boot volume will not take it.
+pub fn write_settings(saved: &Saved) -> Result<(), LoaderError> {
+    let mut volume = boot::get_image_file_system(boot::image_handle())
+        .context("open the boot volume to keep the boot menu's settings")?;
+    let mut root = volume
+        .open_volume()
+        .context("open the boot volume's root directory to keep the boot menu's settings")?;
+    // Written anew rather than over: a shorter text would leave the end of the
+    // longer one behind it.
+    match root.open(SETTINGS_PATH, FileMode::ReadWrite, FileAttribute::empty()) {
+        Ok(old) => old
+            .delete()
+            .context("remove the boot menu's old settings")?,
+        Err(error) if error.status() == Status::NOT_FOUND => {}
+        Err(error) => return Err(error).context("open the boot menu's old settings"),
+    }
+    let mut file = root
+        .open(
+            SETTINGS_PATH,
+            FileMode::CreateReadWrite,
+            FileAttribute::empty(),
+        )
+        .context("create the boot menu's settings")?
+        .into_regular_file()
+        .ok_or(LoaderError::SettingsUnreadable)?;
+    file.write(saved.to_string().as_bytes())
+        .context("write the boot menu's settings")?;
+    file.flush().context("keep the boot menu's settings")
+}
+
+/// Whether `volume` contains the image of a guest of `kind`.
 ///
 /// A missing file is the ordinary answer for almost every volume. Any other
 /// firmware error means the volume could not be inspected reliably and stops
 /// the boot rather than making a selection from an incomplete search.
-fn contains_guest(volume: Handle) -> Result<bool, LoaderError> {
+fn contains_guest(volume: Handle, kind: Kind) -> Result<bool, LoaderError> {
     // SAFETY: `volume` is a handle that publishes `SimpleFileSystem`, installed
     // by firmware's own driver and left in place for the whole boot-services
     // phase. A `GetProtocol` open is untracked, so the obligation is that the
@@ -137,7 +273,7 @@ fn contains_guest(volume: Handle) -> Result<bool, LoaderError> {
     let mut root = filesystem
         .open_volume()
         .context("open a filesystem root directory")?;
-    match root.open(GUEST_IMAGE_PATH, FileMode::Read, FileAttribute::empty()) {
+    match root.open(guest_path(kind), FileMode::Read, FileAttribute::empty()) {
         Ok(_) => Ok(true),
         Err(error) if error.status() == Status::NOT_FOUND => Ok(false),
         Err(error) => Err(LoaderError::Firmware {
@@ -147,20 +283,20 @@ fn contains_guest(volume: Handle) -> Result<bool, LoaderError> {
     }
 }
 
-/// Loads the guest image by its full device path on `volume`.
+/// Loads the image of `found` by its full device path.
 ///
 /// `LoadImage` needs a device path rather than a filesystem handle. The volume
 /// already publishes its hardware path, so the file node is appended to that
 /// path instead of reconstructing a disk or partition path from guessed
 /// firmware details.
-fn load_from(volume: Handle) -> Result<Handle, LoaderError> {
-    // SAFETY: as in `contains_guest`: `volume` publishes `DevicePath` for the
+fn load_from(found: &Found) -> Result<Handle, LoaderError> {
+    // SAFETY: as in `contains_guest`: the volume publishes `DevicePath` for the
     // whole boot-services phase, and nothing uninstalls it while this
     // `ScopedProtocol` is alive on the single running boot processor.
     let device = unsafe {
         boot::open_protocol::<DevicePath>(
             OpenProtocolParams {
-                handle: volume,
+                handle: found.volume,
                 agent: boot::image_handle(),
                 controller: None,
             },
@@ -175,7 +311,7 @@ fn load_from(volume: Handle) -> Result<Handle, LoaderError> {
     }
     let path = builder
         .push(&build::media::FilePath {
-            path_name: GUEST_IMAGE_PATH,
+            path_name: guest_path(found.guest.kind),
         })
         .map_err(|_| LoaderError::GuestPath)?
         .finalize()
@@ -286,7 +422,7 @@ pub fn reserve() -> Result<Reserved, LoaderError> {
 /// below 4 GiB.
 fn allocate_chunk() -> Result<PhysAddr, LoaderError> {
     let span = paging::chunk::CHUNK_SIZE + paging::chunk::CHUNK_ALIGN;
-    let pages = bytes(span / paging::chunk::FRAME_SIZE);
+    let pages = as_usize(span / paging::chunk::FRAME_SIZE);
     let base = match boot::allocate_pages(
         AllocateType::MaxAddress(FOUR_GIB),
         MemoryType::RESERVED,

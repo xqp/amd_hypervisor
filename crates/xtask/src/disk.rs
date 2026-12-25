@@ -154,6 +154,7 @@ pub fn cachyos(force: bool) -> Result<()> {
         disk: Some(image),
         installer: Some(iso),
         tpm: false,
+        boot: vm::Boot::Default,
         gdb: false,
         console: vm::Console::Stdio,
     })?;
@@ -190,6 +191,7 @@ pub fn windows(iso: &Path, force: bool) -> Result<()> {
         disk: Some(image),
         installer: Some(iso.to_path_buf()),
         tpm: true,
+        boot: vm::Boot::Default,
         gdb: false,
         console: vm::Console::Stdio,
     })?;
@@ -268,14 +270,14 @@ fn stream<D: Digest>(body: &mut impl Read, file: &mut File, path: &Path) -> Resu
             reported = total;
         }
     }
-    Ok(hex(&hasher.finalize()))
+    hex(&hasher.finalize())
 }
 
-fn hex(digest: &[u8]) -> String {
+fn hex(digest: &[u8]) -> Result<String> {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
-        write!(out, "{byte:02x}").expect("writing to a String cannot fail");
+        write!(out, "{byte:02x}")?;
     }
-    out
+    Ok(out)
 }

@@ -84,8 +84,8 @@ impl Geometry {
     pub fn of(layout: &Layout) -> Result<Self, GeometryError> {
         let control = layout.control;
         aligned(control)?;
-        let command = offered(layout.command, as_u32(layout::LARGEST_COMMAND))?;
-        let response = offered(layout.response, as_u32(layout::LARGEST_RESPONSE))?;
+        let command = offered(layout.command, const { as_u32(layout::LARGEST_COMMAND) })?;
+        let response = offered(layout.response, const { as_u32(layout::LARGEST_RESPONSE) })?;
         let localities = layout.localities.then(|| control - CONTROL_IN_PAGE);
         let registers = match localities {
             Some(first) => (first, LOCALITIES * LOCALITY_PAGE),

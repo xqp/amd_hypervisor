@@ -87,6 +87,7 @@ pub use crate::{
     vcpu::{
         AUXILIARY_BLOCKS, AuxiliarySlot, AvicProvision, AvicTables, BlockId, Flow, Guest,
         MsrPassthrough, RunHandler, RunPhase, Vcpu, VmloadSet, guest_permissions,
+        read_debug_register, write_debug_register,
     },
 };
 

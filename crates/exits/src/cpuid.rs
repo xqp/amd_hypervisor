@@ -55,6 +55,72 @@ const HYPERVISOR_LEAF_BASE: u32 = 0x4000_0000;
 /// than just the one or two leaves any particular hypervisor happens to use.
 const HYPERVISOR_LEAF_LIMIT: u32 = 0x4000_00FF;
 
+/// The largest standard leaf, and the vendor.
+const VENDOR: u32 = 0x0;
+
+/// The largest extended leaf.
+const EXTENDED_VENDOR: u32 = 0x8000_0000;
+
+/// The first-level cache and translation buffer leaf.
+const FIRST_LEVEL_CACHE: u32 = 0x8000_0005;
+
+/// The second- and third-level cache leaf.
+const OUTER_CACHES: u32 = 0x8000_0006;
+
+/// The leaf describing one cache per subleaf.
+const CACHE_TOPOLOGY: u32 = 0x8000_001D;
+
+/// How many answers [`Fixed`] keeps: the four leaves without subleaves, and the
+/// caches of [`CACHE_TOPOLOGY`] — two of the first level, the second, the third
+/// and the empty one that ends the list.
+const FIXED: usize = 9;
+
+/// This processor's answers to the leaves that never change, each kept from the
+/// first time the guest asks.
+///
+/// `CPUID` is slow, and on a virtualized machine an exit of its own. These are
+/// the leaves a C library reads again and again as every program starts, to
+/// size its copy loops by the caches.
+///
+/// Only leaves nothing can change while the guest runs, and none that
+/// [`exit`] edits. Not the feature leaves, whose words the processor lets
+/// software override through model-specific registers; not the power leaf,
+/// which follows the boost control; not the extended-state leaf, which follows
+/// `XCR0`. Per processor, because the processors of one machine can have
+/// third-level caches of different sizes.
+#[derive(Debug, Default)]
+pub(crate) struct Fixed([Option<CpuidResult>; FIXED]);
+
+impl Fixed {
+    /// Where the answer to `leaf` and `subleaf` is kept, or `None` for one that
+    /// has to be asked of the processor every time.
+    fn slot(leaf: u32, subleaf: u32) -> Option<usize> {
+        match leaf {
+            VENDOR => Some(0),
+            EXTENDED_VENDOR => Some(1),
+            FIRST_LEVEL_CACHE => Some(2),
+            OUTER_CACHES => Some(3),
+            CACHE_TOPOLOGY => usize::try_from(subleaf)
+                .ok()
+                .and_then(|cache| cache.checked_add(4))
+                .filter(|&slot| slot < FIXED),
+            _ => None,
+        }
+    }
+
+    /// The answer to `leaf` and `subleaf` where it is one that never changes,
+    /// asking `processor` for it the first time.
+    fn answer(
+        &mut self,
+        leaf: u32,
+        subleaf: u32,
+        processor: impl FnOnce(u32, u32) -> CpuidResult,
+    ) -> Option<CpuidResult> {
+        let kept = self.0.get_mut(Self::slot(leaf, subleaf)?)?;
+        Some(*kept.get_or_insert_with(|| processor(leaf, subleaf)))
+    }
+}
+
 /// Answers the guest with the machine's own answer, less the extended APIC
 /// register space, the hypervisor-present bit, and anything in the hypervisor
 /// leaf range — and with the virtualization extension as `nested` describes
@@ -86,12 +152,16 @@ const HYPERVISOR_LEAF_LIMIT: u32 = 0x4000_00FF;
 /// bit is what stops software looking there in the first place.
 pub(crate) fn exit(
     vcpu: &mut Vcpu,
+    fixed: &mut Fixed,
     nested: Option<&Advertised>,
     deliver: &mut impl Deliver,
     completed: Completion,
 ) -> Flow {
     let leaf = low(vcpu.save().rax);
     let subleaf = low(vcpu.registers().rcx);
+    if let Some(result) = fixed.answer(leaf, subleaf, processor::cpuid) {
+        return answer(vcpu, result, deliver, completed);
+    }
     // Leaf 0DH needs this live query, not a cached answer: its enabled-state
     // sizes depend on the current XCR0/IA32_XSS configuration. SVM leaves the
     // guest's XCR0 in place; none of the masking below changes xstate or queries
@@ -194,8 +264,8 @@ mod tests {
     use x86_64::registers::control::Cr4Flags;
 
     use super::{
-        OSPKE, OSXSAVE, PKU, STANDARD_FEATURES, STRUCTURED_EXTENDED_FEATURES, XSAVE,
-        control_features, low,
+        CACHE_TOPOLOGY, EXTENDED_FEATURES, FIXED, Fixed, OSPKE, OSXSAVE, PKU, STANDARD_FEATURES,
+        STRUCTURED_EXTENDED_FEATURES, XSAVE, control_features, low,
     };
 
     /// The extended-state enumeration leaf, left live and unmasked.
@@ -322,6 +392,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_fixed_leaf_is_asked_of_the_processor_once_per_cache() {
+        let mut fixed = Fixed::default();
+        let described = |leaf, subleaf| CpuidResult {
+            eax: leaf,
+            ebx: subleaf,
+            ecx: 0,
+            edx: 0,
+        };
+        for cache in 0..5 {
+            let first = fixed.answer(CACHE_TOPOLOGY, cache, described);
+            assert_eq!(first, Some(described(CACHE_TOPOLOGY, cache)));
+            let again = fixed.answer(CACHE_TOPOLOGY, cache, |_, _| {
+                panic!("the answer was already kept")
+            });
+            assert_eq!(again, first);
+        }
+    }
+
+    #[test]
+    fn leaves_that_can_change_or_are_edited_are_never_kept() {
+        for leaf in [
+            STANDARD_FEATURES,
+            0x6,
+            STRUCTURED_EXTENDED_FEATURES,
+            0xB,
+            EXTENDED_STATE,
+            EXTENDED_FEATURES,
+            0x8000_0007,
+            nested::advertise::SVM_LEAF,
+            0x8000_001E,
+            nested::advertise::MEMORY_ENCRYPTION_LEAF,
+        ] {
+            assert_eq!(Fixed::slot(leaf, 0), None, "{leaf:#x}");
+        }
+        for subleaf in [5, u32::MAX] {
+            assert_eq!(Fixed::slot(CACHE_TOPOLOGY, subleaf), None);
+        }
+        assert_eq!(Fixed::slot(CACHE_TOPOLOGY, 4), Some(FIXED - 1));
     }
 
     #[test]

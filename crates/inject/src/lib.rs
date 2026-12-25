@@ -100,8 +100,11 @@
 //!
 //! What lets the guest know the flag has opened differs between the two. Where
 //! the block keeps the flag, the interrupt window is armed as ever and the
-//! processor does not open it until the flag is set; a non-maskable interrupt
-//! is posted rather than injected, and the processor delivers it the same way.
+//! processor does not open it until the flag is set. A non-maskable interrupt
+//! is posted rather than injected where the processor virtualizes their masking
+//! too, and it delivers it the same way; where it does not, the interrupt stays
+//! owed here and the guest's `STGI` is to be intercepted while it does, which
+//! is what [`Pending::nmi_held`] says.
 //! Where the flag is kept in software the processor cannot see it, so a window
 //! armed while it is clear would open at once and exit again at every
 //! instruction — so nothing is armed, and the guest's `STGI`, which always
@@ -302,6 +305,20 @@ impl Pending {
     #[must_use]
     pub fn nmi_owed(&self, vcpu: &Vcpu) -> bool {
         self.nmi != 0 && !self.inside_nmi(vcpu)
+    }
+
+    /// Whether an owed non-maskable interrupt waits for the guest to set its
+    /// global interrupt flag with nothing in the processor to deliver it then:
+    /// the guest's `STGI` has to exit for it to be looked at again.
+    /// `software_gif` is as [`gif`] takes it.
+    #[must_use]
+    pub fn nmi_held(&self, vcpu: &Vcpu, software_gif: Option<bool>) -> bool {
+        self.awaits_gif(vcpu.primary_control().interrupt_control, software_gif)
+    }
+
+    /// [`Pending::nmi_held`], of a block with `interrupts`.
+    fn awaits_gif(&self, interrupts: InterruptControl, software_gif: Option<bool>) -> bool {
+        self.nmi != 0 && self.blocking == Blocking::Iret && !flag(interrupts, software_gif)
     }
 
     /// Takes one owed non-maskable interrupt out of the guest's hands, for a
@@ -958,12 +975,15 @@ pub fn arm(vcpu: &mut Vcpu) {
     control.interrupt_control = control
         .interrupt_control
         .with_intercept_interrupt_masking(true);
-    if Blocking::supports_virtual(features) {
+    // On its own as well as beside virtual non-maskable interrupts: a guest
+    // that runs guests of its own clears and sets the flag around every entry
+    // into one, which is two exits each time where the block does not keep it.
+    if features.is_some_and(|features| features.contains(SvmFeatures::VGIF)) {
         control.interrupt_control = control
             .interrupt_control
             .with_virtual_gif(true)
             .with_virtual_gif_enable(true)
-            .with_virtual_nmi_enable(true);
+            .with_virtual_nmi_enable(Blocking::supports_virtual(features));
     }
     vcpu.soil_block(
         BlockId::Primary,
@@ -1181,6 +1201,23 @@ mod tests {
         );
         assert!(!flag(unkept, Some(false)));
         assert!(flag(InterruptControl::new(), Some(true)));
+    }
+
+    #[test]
+    fn an_nmi_awaits_the_flag_only_where_the_processor_cannot_hold_it() {
+        let kept = InterruptControl::new().with_virtual_gif_enable(true);
+        let mut pending = Pending {
+            blocking: Blocking::Iret,
+            ..Pending::new()
+        };
+        assert!(!pending.awaits_gif(kept, None), "nothing is owed");
+        pending.raise_nmi();
+        assert!(pending.awaits_gif(kept, None));
+        assert!(!pending.awaits_gif(kept.with_virtual_gif(true), None));
+        assert!(pending.awaits_gif(InterruptControl::new(), Some(false)));
+        assert!(!pending.awaits_gif(InterruptControl::new(), None));
+        pending.blocking = Blocking::Virtual;
+        assert!(!pending.awaits_gif(kept, None), "the processor holds it");
     }
 
     #[test]

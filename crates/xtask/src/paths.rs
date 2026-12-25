@@ -15,18 +15,18 @@ use std::{
 use anyhow::{Context, Result};
 
 /// Repository root, derived from this crate's location at compile time.
-pub fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+pub fn workspace_root() -> Result<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
-        .expect("crates/xtask sits two levels below the workspace root")
-        .to_path_buf()
+        .context("crates/xtask does not sit two levels below the workspace root")?;
+    Ok(root.to_path_buf())
 }
 
 /// Staged EFI-system-partition directory, served to QEMU as a virtual FAT
 /// drive.
-pub fn esp_dir() -> PathBuf {
-    workspace_root().join("dist/esp")
+pub fn esp_dir() -> Result<PathBuf> {
+    Ok(workspace_root()?.join("dist/esp"))
 }
 
 /// Subdirectory of the per-user cache, created on first use.

@@ -197,8 +197,19 @@ impl Idt {
     ///
     /// [`DescriptorError::OutOfMemory`] if the table cannot be allocated.
     pub(crate) fn build(selector: SegmentSelector) -> Result<Box<Self>, DescriptorError> {
-        let mut table = Box::try_new(Self([Gate::MISSING; Vector::COUNT]))
-            .map_err(|_| DescriptorError::OutOfMemory)?;
+        let mut raw = Box::<Self>::try_new_uninit().map_err(|_| DescriptorError::OutOfMemory)?;
+        let ptr = raw.as_mut_ptr().cast::<Gate>();
+        for i in 0..Vector::COUNT {
+            // SAFETY: the table is exactly `Vector::COUNT` gates and `i` is below
+            // that, so the write is aligned and inside the allocation, which
+            // `raw` owns alone.
+            unsafe {
+                ptr.add(i).write_volatile(Gate::MISSING);
+            }
+        }
+        // SAFETY: the loop above wrote every gate, and the table holds nothing
+        // else.
+        let mut table = unsafe { raw.assume_init() };
         gates!(&mut table, selector);
         Ok(table)
     }

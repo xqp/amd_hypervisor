@@ -95,6 +95,31 @@ pub enum Space {
 #[error("this image does not trust its guest with that memory")]
 pub struct Untrusted;
 
+/// What nested virtualization support a partition sets aside at bring-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NestedSupport {
+    /// The guest may not run guests of its own.
+    Disabled,
+    /// The guest may run guests of its own, without composed nested page
+    /// tables.
+    Base,
+    /// The guest may run guests of its own, including composed nested page
+    /// tables.
+    Composed,
+}
+
+impl NestedSupport {
+    /// Whether the partition reserves nested address space identifiers.
+    const fn enabled(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    /// Whether the partition reserves composed nested page tables.
+    const fn composed(self) -> bool {
+        matches!(self, Self::Composed)
+    }
+}
+
 /// One guest: its memory, the tag its translations carry, and the tables its
 /// interrupts run on when the hardware delivers them.
 #[derive(Debug)]
@@ -132,13 +157,14 @@ impl Partition {
     /// shared by every processor of the guest; what is per-processor is
     /// resolved when each one attaches.
     ///
-    /// `nested` says whether the guest may run guests of its own. If it may,
-    /// the identifiers its guests are tagged with are set aside here, in one
-    /// block right behind the guest's own and before anything else could take
-    /// one: every identifier the processor has left, up to a cap — and the
-    /// frames the nested tables composed for those guests are built out of
-    /// are carved from the chunk, once, sized for every processor the machine
-    /// has.
+    /// `nested` says whether the guest may run guests of its own, and whether
+    /// composed nested page tables are set aside for them. Whenever nested
+    /// execution is enabled, the identifiers its guests are tagged with are set
+    /// aside here, in one block right behind the guest's own and before
+    /// anything else could take one: every identifier the processor has left,
+    /// up to a cap. Where [`NestedSupport::Composed`] is requested, the frames
+    /// the composed nested page tables are built out of are also carved from
+    /// the chunk, once, sized for every processor the machine has.
     ///
     /// # Errors
     ///
@@ -149,17 +175,19 @@ impl Partition {
     pub fn establish(
         space: &mut AddressSpace,
         avic: Option<vcpu::AvicTables>,
-        nested: bool,
+        nested: NestedSupport,
     ) -> Result<Self, PartitionError> {
         let asids = asids()?;
         let asid = asids.take()?;
         let l2_asids = nested
+            .enabled()
             .then(|| asids.take_block(nested_count(asids.count())))
             .transpose()?;
         let window = space.direct_map();
         let npt = Npt::create(space.frames(), window)?;
         let processors = cpu::roster().map_or(1, cpu::Roster::count);
         let composer = nested
+            .composed()
             .then(|| Composer::create(space.frames(), window, processors))
             .transpose()?;
         let io = io::Permissions::create(space.frames(), window)?;
@@ -464,6 +492,22 @@ impl Partition {
         frame: PhysAddr,
     ) -> Result<Change, PartitionError> {
         Ok(self.npt.back(space.frames(), gpa, frame)?)
+    }
+
+    /// Backs a contiguous guest physical range `[gpa, gpa + bytes)` with
+    /// contiguous hypervisor frames starting at `frame`.
+    ///
+    /// # Errors
+    ///
+    /// [`PartitionError::Npt`] if the range cannot be backed.
+    pub fn back_range(
+        &self,
+        space: &mut AddressSpace,
+        gpa: PhysAddr,
+        frame: PhysAddr,
+        bytes: u64,
+    ) -> Result<Change, PartitionError> {
+        Ok(self.npt.back_range(space.frames(), gpa, frame, bytes)?)
     }
 
     /// The owned backing of a carried guest page, including its byte offset.

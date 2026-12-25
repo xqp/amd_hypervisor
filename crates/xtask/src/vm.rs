@@ -63,6 +63,14 @@ const REALTEK_MAC: &str = "52:54:00:98:76:54";
 /// Memory the guest is given. Enough for a desktop installer to run in.
 const MEMORY: &str = "8G";
 
+/// How firmware chooses the boot device.
+pub enum Boot {
+    /// Follow the configured boot order.
+    Default,
+    /// Give the user ten seconds to request the boot menu.
+    Menu,
+}
+
 /// Everything needed to assemble one QEMU invocation.
 ///
 /// `esp` and `installer` are mutually exclusive: whichever is present claims
@@ -78,6 +86,8 @@ pub struct Spec {
     pub installer: Option<PathBuf>,
     /// Attach an emulated TPM 2.0 backed by `swtpm`.
     pub tpm: bool,
+    /// Whether to offer the firmware boot menu.
+    pub boot: Boot,
     /// Expose QEMU's guest GDB stub on the local machine.
     pub gdb: bool,
     /// Where the guest's own log output goes, and whether it has anywhere to go
@@ -118,7 +128,12 @@ pub enum Console {
 #[derive(Clone, Copy)]
 pub enum Layering {
     /// Boot the staged hypervisor media, with the guest disk behind it.
-    Hypervisor,
+    Hypervisor {
+        /// Build the virtual TPM into the hypervisor.
+        vtpm: bool,
+        /// Build the guest-invisible live overlay HUD into the hypervisor.
+        overlay: bool,
+    },
     /// Boot the guest disk directly. Nothing is built, because nothing of
     /// pulzar's is used.
     Bare,
@@ -133,13 +148,14 @@ pub enum Layering {
 pub fn run(
     os: Guest,
     release: bool,
+    boot: Boot,
     gdb: bool,
     silent: bool,
     console: Console,
     layering: Layering,
 ) -> Result<()> {
     ensure!(
-        matches!(layering, Layering::Hypervisor) || os != Guest::None,
+        matches!(layering, Layering::Hypervisor { .. }) || os != Guest::None,
         "nothing to boot: --no-hypervisor leaves only the guest disk, and --os none leaves no disk"
     );
     let disk = match os {
@@ -152,7 +168,13 @@ pub fn run(
         )?),
     };
     let esp = match layering {
-        Layering::Hypervisor => Some(esp::stage(release, silent)?),
+        Layering::Hypervisor { vtpm, overlay } => Some(esp::stage(esp::Options {
+            os,
+            profile: esp::Profile::from_release(release),
+            silent,
+            vtpm,
+            overlay,
+        })?),
         Layering::Bare => {
             println!("booting {} with no hypervisor in front of it", os.label());
             None
@@ -163,7 +185,9 @@ pub fn run(
         esp,
         disk,
         installer: None,
-        tpm: matches!(os, Guest::Windows),
+        tpm: matches!(os, Guest::Windows)
+            || matches!(layering, Layering::Hypervisor { vtpm: true, .. }),
+        boot,
         gdb,
         console,
     })
@@ -171,7 +195,9 @@ pub fn run(
 
 /// Launches QEMU as described by `spec` and waits for it to exit.
 pub fn launch(spec: &Spec) -> Result<()> {
-    let (code, vars) = firmware(spec.label)?;
+    let windows = spec.label == Guest::Windows.label();
+    let secure_capable = cfg!(target_os = "linux") && windows;
+    let (code, vars) = firmware(spec.label, secure_capable)?;
     let mut qemu = Command::new("qemu-system-x86_64");
     qemu.args([
         "-machine",
@@ -179,9 +205,24 @@ pub fn launch(spec: &Spec) -> Result<()> {
         "-cpu",
         PROCESSOR,
     ]);
+    if secure_capable {
+        // This OVMF build requires SMM to protect authenticated variable writes.
+        qemu.args([
+            "-machine",
+            "smm=on",
+            "-global",
+            "driver=cfi.pflash01,property=secure,value=on",
+        ]);
+    }
     qemu.args(["-smp", TOPOLOGY, "-m", MEMORY]);
-    qemu.args(["-no-shutdown", "-no-reboot"]);
+    // Windows Setup reboots several times before the first desktop login.
+    if !windows || spec.esp.is_some() {
+        qemu.args(["-no-shutdown", "-no-reboot"]);
+    }
     qemu.args(["-overcommit", "cpu-pm=on"]);
+    if matches!(spec.boot, Boot::Menu) {
+        qemu.args(["-boot", "menu=on,splash-time=10000"]);
+    }
     if spec.gdb {
         qemu.args(["-gdb", "tcp:127.0.0.1:1234"]);
     }
@@ -332,17 +373,33 @@ fn existing_image(guest: Guest, hint: &str) -> Result<PathBuf> {
     Ok(image)
 }
 
-/// Returns the OVMF code image and this guest's writable variable store,
-/// fetching the prebuilt firmware and seeding the store on first use.
-fn firmware(label: &str) -> Result<(PathBuf, PathBuf)> {
-    let prebuilt = Prebuilt::fetch(Source::LATEST, paths::cache_dir("ovmf")?)
-        .context("failed to fetch prebuilt OVMF firmware")?;
+/// Keep the same firmware and boot entries across installation and later boots.
+fn firmware(label: &str, secure_capable: bool) -> Result<(PathBuf, PathBuf)> {
+    let (code, template) = if secure_capable {
+        // The unprovisioned template leaves Secure Boot in setup mode so the
+        // unsigned loader can boot after Windows installation.
+        let code = PathBuf::from("/usr/share/OVMF/OVMF_CODE_4M.secboot.fd");
+        let template = PathBuf::from("/usr/share/OVMF/OVMF_VARS_4M.fd");
+        ensure!(
+            code.is_file() && template.is_file(),
+            "install the ovmf package with {} and {}",
+            code.display(),
+            template.display()
+        );
+        (code, template)
+    } else {
+        let prebuilt = Prebuilt::fetch(Source::LATEST, paths::cache_dir("ovmf")?)
+            .context("failed to fetch prebuilt OVMF firmware")?;
+        (
+            prebuilt.get_file(Arch::X64, FileType::Code),
+            prebuilt.get_file(Arch::X64, FileType::Vars),
+        )
+    };
     let vars = vars_path(label)?;
     if !vars.exists() {
-        fs::copy(prebuilt.get_file(Arch::X64, FileType::Vars), &vars)
-            .with_context(|| format!("failed to seed {}", vars.display()))?;
+        fs::copy(template, &vars).with_context(|| format!("failed to seed {}", vars.display()))?;
     }
-    Ok((prebuilt.get_file(Arch::X64, FileType::Code), vars))
+    Ok((code, vars))
 }
 
 fn vars_path(label: &str) -> Result<PathBuf> {

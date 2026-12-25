@@ -52,11 +52,16 @@ use crate::{
 };
 pub use crate::{selector::Level, state::Fault};
 
-/// Whether this image virtualizes the guest's performance counters.
+/// Whether the guest's performance counters are virtualized.
 ///
-/// False in a pass-through image: no PMU entry point may probe, claim or
-/// temporarily silence the machine's counters.
-pub const ENABLED: bool = config::PMU;
+/// False in a pass-through image and in a boot that chose to go without: no
+/// PMU entry point may probe, claim or temporarily silence the machine's
+/// counters then.
+#[inline]
+#[must_use]
+pub fn enabled() -> bool {
+    config::pmu()
+}
 
 /// Every processor's counters, by roster position.
 static PMUS: Once<Box<[Slot]>> = Once::new();
@@ -119,7 +124,7 @@ impl Slot {
 ///
 /// [`CpuError`] if the roster of processors has not been read.
 pub fn install() -> Result<(), CpuError> {
-    if !ENABLED {
+    if !enabled() {
         return Ok(());
     }
     let count = cpu::roster()?.count();
@@ -142,7 +147,7 @@ pub fn claim() {
 
 /// The registers whose every access by the guest is answered here.
 pub fn intercepted() -> impl Iterator<Item = u32> {
-    ENABLED
+    enabled()
         .then(|| state::intercepted(machine()))
         .into_iter()
         .flatten()
@@ -151,7 +156,7 @@ pub fn intercepted() -> impl Iterator<Item = u32> {
 /// Whether `msr` is one of them.
 #[must_use]
 pub fn claims(msr: u32) -> bool {
-    ENABLED && state::claims(msr, machine)
+    enabled() && state::claims(msr, machine)
 }
 
 /// What the guest reads from `msr`.
@@ -200,7 +205,7 @@ pub fn reset(vcpu: &mut Vcpu) {
 /// nothing of where they are. A pass-through image runs `run` without any
 /// access to the counters.
 pub fn quiet<R>(run: impl FnOnce() -> R) -> R {
-    if !ENABLED {
+    if !enabled() {
         return run();
     }
     let machine = machine();
@@ -248,7 +253,7 @@ fn with<R>(act: impl FnOnce(&mut Pmu, &Machine) -> R) -> Option<R> {
 
 /// This processor's counters.
 fn slot() -> Option<&'static Slot> {
-    if !ENABLED {
+    if !enabled() {
         return None;
     }
     let slots = PMUS.get()?;
@@ -264,7 +269,7 @@ mod tests {
     //! Policy and uninstalled entry points must not reach CPU or counter state.
 
     use super::{
-        ENABLED, Fault, PMUS, Slot, claim, claims, install, intercepted, quiet, read_msr, with,
+        Fault, PMUS, Slot, claim, claims, enabled, install, intercepted, quiet, read_msr, with,
     };
 
     #[test]
@@ -290,7 +295,7 @@ mod tests {
 
     #[test]
     fn passthrough_policy_never_initializes_or_quiets_counters() {
-        if ENABLED {
+        if enabled() {
             return;
         }
         assert_eq!(install(), Ok(()));

@@ -136,8 +136,8 @@ pub use crate::{
         msr::{apic_enabled, claims, intercepted, read_msr, write_msr},
     },
     hardware::timer::{
-        HostSource, adjust_deadline, check_timer, host_deadline_due, retry_external,
-        set_host_deadline,
+        HostSource, adjust_deadline, check_timer, host_deadline_due, preempt, preempt_off,
+        retry_external, set_host_deadline,
     },
     lifecycle::{
         arrival::{arrived, suppressed},
@@ -147,8 +147,9 @@ pub use crate::{
     machine::{
         diagnostics::{Wakes, describe, wakes},
         exits::{
-            committed, news, nmi_owed, nominate, observe_task_priority_class, raise_nmi, set_away,
-            set_task_priority_class, summons, take_nmi, task_priority, task_priority_intercepted,
+            committed, end_next_run, news, nmi_owed, nominate, observe_task_priority_class,
+            raise_nmi, set_away, set_task_priority_class, summons, take_nmi, task_priority,
+            task_priority_intercepted,
         },
         install::{install, x2apic_offered},
         ownership::{Joining, bring_up_finished, claim_processor},

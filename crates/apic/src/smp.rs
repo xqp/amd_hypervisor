@@ -77,15 +77,6 @@ use crate::{
     trampoline::Trampoline,
 };
 
-/// Pages behind each started processor's stack: one hundred and twenty-eight
-/// kilobytes, with an unmapped guard page below and above.
-///
-/// The same as the stack the loader gives the boot processor. A processor that
-/// has been started runs the same code every other one does, so sizing its
-/// stack for less would only mean finding out later which of them is the one
-/// that overflows.
-const STACK_PAGES: u64 = 32;
-
 /// How long a processor is left in reset before it is told where to begin.
 ///
 /// The architecture's own figure for the `INIT` sequence.
@@ -335,7 +326,8 @@ fn start_each(
 
 /// A stack for one processor to run on, out of the machine's address space.
 fn allocate_stack() -> Result<Stack, ApicError> {
-    paging::with(|space| space.allocate_stack(STACK_PAGES))?.map_err(ApicError::from)
+    paging::with(|space| space.allocate_stack(paging::chunk::HOST_STACK_PAGES))?
+        .map_err(ApicError::from)
 }
 
 /// Takes one processor from reset to attached.

@@ -34,27 +34,13 @@ use core::fmt;
 use font8x8::legacy::BASIC_LEGACY;
 use handoff::Framebuffer;
 
-/// Pixels each glyph cell is wide and tall on the display.
-///
-/// One source pixel of the 8×8 glyph becomes a block of this many by this
-/// many, which is what keeps an ordinary terminal readable on a panel a
-/// modern firmware picks by default.
-const SCALE: usize = 2;
-
-/// Glyph width in source pixels, which is the font's own.
-const GLYPH_WIDTH: usize = 8;
-/// Glyph height in source pixels, which is also the font's own.
+/// One cell holds a native 8×8 glyph and two blank scan lines.
+const CELL_WIDTH: usize = 8;
 const GLYPH_HEIGHT: usize = 8;
+const CELL_HEIGHT: usize = GLYPH_HEIGHT + 2;
 
-/// Cell size on the display, in pixels.
-const CELL_WIDTH: usize = GLYPH_WIDTH * SCALE;
-/// Cell size on the display, in pixels.
-const CELL_HEIGHT: usize = GLYPH_HEIGHT * SCALE;
-
-/// Foreground colour of a drawn glyph: white.
+/// White ink on a cleared black row.
 const FOREGROUND: [u8; 3] = [0xFF; 3];
-/// Background colour behind and around a drawn glyph: black.
-const BACKGROUND: [u8; 3] = [0x00; 3];
 
 /// The lowest character code with a glyph worth drawing.
 const FIRST_PRINTABLE: u8 = 0x20;
@@ -105,6 +91,8 @@ pub(crate) struct Cursor {
     pub(crate) column: usize,
     /// Cells from the top edge of the display.
     pub(crate) row: usize,
+    /// The first row may still contain firmware output until the first write.
+    started: bool,
 }
 
 /// The geometry of a screen, and everything drawing needs besides the bytes.
@@ -127,43 +115,42 @@ impl Canvas {
             return None;
         }
         let channels = Channels::of(screen.format)?;
-        Some(Self {
+        let canvas = Self {
             width: screen.width,
             height: screen.height,
             pitch: screen.pitch,
             channels,
-        })
+        };
+        (canvas.columns() > 0 && canvas.rows() > 0).then_some(canvas)
     }
 
     /// Bytes the drawing surface spans, which is what a mapping must cover.
-    pub(crate) fn span(&self) -> u64 {
-        u64::from(self.pitch) * u64::from(self.height)
+    pub(crate) const fn span(&self) -> usize {
+        self.pitch_bytes() * self.height as usize
     }
 
     /// Bytes from one scan line's first pixel to the next.
-    fn pitch_bytes(&self) -> usize {
-        usize::try_from(self.pitch).expect("a pitch fits a usize")
+    const fn pitch_bytes(&self) -> usize {
+        self.pitch as usize
     }
 
     /// Cells across, which is the width less any trailing partial cell.
-    fn columns(&self) -> usize {
-        let cell = u32::try_from(CELL_WIDTH).expect("a cell width fits u32");
-        usize::try_from(self.width / cell).expect("cells across fit a usize")
+    const fn columns(&self) -> usize {
+        self.width as usize / CELL_WIDTH
     }
 
     /// Cells down.
-    fn rows(&self) -> usize {
-        let cell = u32::try_from(CELL_HEIGHT).expect("a cell height fits u32");
-        usize::try_from(self.height / cell).expect("cells down fit a usize")
+    const fn rows(&self) -> usize {
+        self.height as usize / CELL_HEIGHT
     }
 
-    /// Writes one string, starting wherever the cursor says and scrolling
-    /// when the bottom row fills.
-    ///
-    /// Characters the carried font has no answer for draw as
-    /// [`UNKNOWN_GLYPH`]; a newline moves to the first cell of the next row,
-    /// filling a row that was already the last one by scrolling everything up.
+    /// Writes from the cursor, wrapping to the top without reading video
+    /// memory.
     pub(crate) fn write_str(&self, pixels: &mut [u8], cursor: &mut Cursor, text: &str) {
+        if !cursor.started && !text.is_empty() {
+            self.clear_row(pixels, cursor.row);
+            cursor.started = true;
+        }
         for character in text.chars() {
             let glyph = match u8::try_from(character) {
                 Ok(byte @ FIRST_PRINTABLE..=LAST_PRINTABLE) => byte,
@@ -181,44 +168,33 @@ impl Canvas {
         }
     }
 
-    /// Moves to the first cell of the next row, scrolling a full display.
+    /// Leave the next line blank so the newest record is easy to find.
     fn newline(&self, pixels: &mut [u8], cursor: &mut Cursor) {
         cursor.column = 0;
         cursor.row += 1;
         if cursor.row == self.rows() {
-            cursor.row -= 1;
-            self.scroll(pixels);
+            cursor.row = 0;
+        }
+        self.clear_row(pixels, cursor.row);
+    }
+
+    fn clear_row(&self, pixels: &mut [u8], row: usize) {
+        let bytes = self.pitch_bytes() * CELL_HEIGHT;
+        let start = row * bytes;
+        if let Some(row) = pixels.get_mut(start..start + bytes) {
+            row.fill(0);
         }
     }
 
-    /// Moves every scan line up one cell height and clears the freed row.
-    fn scroll(&self, pixels: &mut [u8]) {
-        let lift = self.pitch_bytes() * CELL_HEIGHT;
-        let tail = pixels.len() - lift;
-        pixels.copy_within(lift.., 0);
-        pixels[tail..].fill(0);
-    }
-
-    /// Draws one glyph into the cell the cursor names, background included,
-    /// so a cell never shows a blend of this line and the last one.
+    /// The cursor only advances over cleared cells, so only ink needs a store.
     fn draw(&self, pixels: &mut [u8], cursor: &Cursor, byte: u8) {
         let ink = self.channels.encode(FOREGROUND);
-        let blank = self.channels.encode(BACKGROUND);
         let origin_x = cursor.column * CELL_WIDTH;
         let origin_y = cursor.row * CELL_HEIGHT;
-        for (row_index, row) in BASIC_LEGACY[usize::from(byte)].into_iter().enumerate() {
-            for bit in 0..GLYPH_WIDTH {
-                // The font spells rows top-down with bit zero leftmost.
-                let colour = if row & (1 << bit) != 0 { ink } else { blank };
-                for dy in 0..SCALE {
-                    for dx in 0..SCALE {
-                        self.write_pixel(
-                            pixels,
-                            origin_x + bit * SCALE + dx,
-                            origin_y + row_index * SCALE + dy,
-                            colour,
-                        );
-                    }
+        for (y, row) in BASIC_LEGACY[usize::from(byte)].into_iter().enumerate() {
+            for x in 0..CELL_WIDTH {
+                if row & (1 << x) != 0 {
+                    self.write_pixel(pixels, origin_x + x, origin_y + y, ink);
                 }
             }
         }
@@ -227,15 +203,15 @@ impl Canvas {
     /// Stores one pixel, ignoring coordinates off the visible area rather
     /// than wrapping them into a neighbouring scan line.
     fn write_pixel(&self, pixels: &mut [u8], x: usize, y: usize, colour: [u8; 4]) {
-        let width = usize::try_from(self.width).expect("a width fits a usize");
-        let height = usize::try_from(self.height).expect("a height fits a usize");
-        if x >= width || y >= height {
+        if x >= self.width as usize || y >= self.height as usize {
             return;
         }
         // Widening: the constant is `u32`, and `usize` carries no lossless
         // conversion from it on this target.
         let offset = y * self.pitch_bytes() + x * Framebuffer::BYTES_PER_PIXEL as usize;
-        pixels[offset..offset + colour.len()].copy_from_slice(&colour);
+        if let Some(pixel) = pixels.get_mut(offset..offset + colour.len()) {
+            pixel.copy_from_slice(&colour);
+        }
     }
 }
 
@@ -274,7 +250,7 @@ impl fmt::Write for Efifb {
             canvas,
             cursor,
         } = self;
-        let span = usize::try_from(canvas.span()).expect("the span fits a usize");
+        let span = canvas.span();
         // SAFETY: `address` was vouched for by whoever built this writer
         // through `describe`: it names the first byte of a live mapping
         // covering `canvas.span()` bytes, established once and never moved,
@@ -292,10 +268,7 @@ impl fmt::Write for Efifb {
 mod tests {
     //! Drawing decisions, over buffers that stand in for the mapping.
 
-    use super::{
-        BACKGROUND, CELL_HEIGHT, CELL_WIDTH, Canvas, Channels, Cursor, FOREGROUND, GLYPH_HEIGHT,
-        SCALE,
-    };
+    use super::{CELL_HEIGHT, CELL_WIDTH, Canvas, Channels, Cursor, FOREGROUND, GLYPH_HEIGHT};
     extern crate std;
     use std::{vec, vec::Vec};
 
@@ -313,7 +286,7 @@ mod tests {
 
     /// A buffer standing in for the mapping of [`small_canvas`].
     fn small_pixels() -> Vec<u8> {
-        vec![0xEE; small_canvas().span().try_into().expect("span fits")]
+        vec![0xEE; small_canvas().span()]
     }
 
     /// Reads the channel words of the pixel at `(x, y)` as red, green, blue.
@@ -349,6 +322,14 @@ mod tests {
             format: handoff::Framebuffer::BGRX,
         };
         assert!(Canvas::of(&usable).is_some());
+        assert!(Canvas::of(&handoff::Framebuffer { width: 7, ..usable }).is_none());
+        assert!(
+            Canvas::of(&handoff::Framebuffer {
+                height: 9,
+                ..usable
+            })
+            .is_none()
+        );
 
         let blt_only = handoff::Framebuffer {
             format: 3,
@@ -361,6 +342,13 @@ mod tests {
             ..usable
         };
         assert!(Canvas::of(&short_pitch).is_none());
+
+        // Four bytes a pixel of this many pixels is zero in 32 bits.
+        let wrapping = handoff::Framebuffer {
+            width: 1 << 30,
+            ..usable
+        };
+        assert!(Canvas::of(&wrapping).is_none());
     }
 
     #[test]
@@ -369,48 +357,25 @@ mod tests {
             pitch: 40 * 4,
             ..small_canvas()
         };
-        assert_eq!(padded.span(), 40 * 4 * 32);
+        assert_eq!(padded.span(), 40 * 4 * padded.height as usize);
     }
 
     #[test]
-    fn a_glyph_draws_its_pixels_and_the_background_fills_the_rest_of_the_cell() {
+    fn native_glyphs_leave_two_blank_scan_lines_and_survive_split_writes() {
         let canvas = small_canvas();
         let mut pixels = small_pixels();
-        canvas.draw(&mut pixels, &Cursor::default(), b'|');
-        // Inside the cell every pixel is one of the two colours — never the
-        // stand-in pattern, which is what a background-less draw would leave
-        // behind around the glyph.
-        for y in 0..CELL_HEIGHT {
-            for x in 0..CELL_WIDTH {
-                let seen = pixel(&pixels, x, y);
-                assert!(
-                    seen == FOREGROUND || seen == BACKGROUND,
-                    "pixel ({x}, {y}) is neither ink nor background"
-                );
-            }
-        }
-        // And outside it nothing was touched.
-        assert_eq!(pixel(&pixels, CELL_WIDTH + 1, CELL_HEIGHT + 1), [0xEE; 3]);
-    }
-
-    #[test]
-    fn one_source_pixel_becomes_a_block_of_the_scale() {
-        let canvas = small_canvas();
-        let mut pixels = small_pixels();
-        canvas.draw(&mut pixels, &Cursor::default(), b'|');
-        let lit = inked(&pixels);
-        assert!(!lit.is_empty(), "the glyph drew nothing");
-        // Every lit source pixel appears as SCALE×SCALE screen pixels: each
-        // lit position has its whole block beside it.
-        for (x, y) in &lit {
-            let source_x = x / SCALE;
-            let source_y = y / SCALE;
-            for dy in 0..SCALE {
-                for dx in 0..SCALE {
+        let mut cursor = Cursor::default();
+        canvas.write_str(&mut pixels, &mut cursor, "|");
+        canvas.write_str(&mut pixels, &mut cursor, "#");
+        assert_eq!((CELL_WIDTH, CELL_HEIGHT), (8, 10));
+        for (column, byte) in b"|#".iter().enumerate() {
+            for y in 0..CELL_HEIGHT {
+                for x in 0..CELL_WIDTH {
+                    let lit = y < GLYPH_HEIGHT
+                        && super::BASIC_LEGACY[usize::from(*byte)][y] & (1 << x) != 0;
                     assert_eq!(
-                        pixel(&pixels, source_x * SCALE + dx, source_y * SCALE + dy),
-                        FOREGROUND,
-                        "block at ({source_x}, {source_y}) incomplete"
+                        pixel(&pixels, column * CELL_WIDTH + x, y),
+                        if lit { FOREGROUND } else { [0; 3] }
                     );
                 }
             }
@@ -443,7 +408,7 @@ mod tests {
         let mut pixels = small_pixels();
         let mut cursor = Cursor::default();
         canvas.write_str(&mut pixels, &mut cursor, "\n");
-        assert_eq!(cursor, Cursor { column: 0, row: 1 });
+        assert_eq!((cursor.column, cursor.row), (0, 1));
     }
 
     #[test]
@@ -457,30 +422,18 @@ mod tests {
     }
 
     #[test]
-    fn a_newline_on_the_last_row_scrolls_one_cell_height_and_clears_behind_it() {
+    fn wrapping_clears_only_the_destination_row_including_stale_text() {
         let canvas = small_canvas();
-        let lift = usize::try_from(canvas.pitch).expect("pitch fits") * CELL_HEIGHT;
         let mut pixels = small_pixels();
-        let last_row = canvas.rows() - 1;
-        let mut cursor = Cursor {
-            column: 0,
-            row: last_row,
-        };
-        canvas.draw(&mut pixels, &cursor, b'#');
-        let drawn = inked(&pixels);
-        assert!(!drawn.is_empty());
-
-        canvas.newline(&mut pixels, &mut cursor);
-
-        assert_eq!(cursor.row, last_row);
-        // Every inked pixel moved up exactly one cell height and no ink is
-        // left where it was.
-        for (x, y) in drawn {
-            assert_eq!(pixel(&pixels, x, y - CELL_HEIGHT), FOREGROUND);
-            assert_eq!(pixel(&pixels, x, y), BACKGROUND);
-        }
-        // And the freed row holds zeros rather than the stand-in pattern.
-        assert!(pixels[pixels.len() - lift..].iter().all(|byte| *byte == 0));
+        let mut cursor = Cursor::default();
+        canvas.write_str(&mut pixels, &mut cursor, "##|");
+        let row_bytes = canvas.pitch_bytes() * CELL_HEIGHT;
+        let last = pixels[row_bytes..].to_vec();
+        assert!(last.contains(&0xff));
+        canvas.write_str(&mut pixels, &mut cursor, "\n");
+        assert_eq!((cursor.column, cursor.row), (0, 0));
+        assert!(pixels[..row_bytes].iter().all(|byte| *byte == 0));
+        assert_eq!(pixels[row_bytes..], last);
     }
 
     #[test]
@@ -489,18 +442,9 @@ mod tests {
         let mut pixels = small_pixels();
         let mut cursor = Cursor::default();
         canvas.write_str(&mut pixels, &mut cursor, "\u{2603}");
-        // The unknown mark drew into the first cell, which is what disturbing
-        // its stand-in pattern proves; the point is that nothing panicked and
-        // nothing was skipped.
-        assert!(pixels[..CELL_WIDTH * 4].iter().any(|byte| *byte != 0xEE));
+        let mut expected = small_pixels();
+        canvas.write_str(&mut expected, &mut Cursor::default(), "?");
+        assert_eq!(pixels, expected);
         assert_eq!(cursor.column, 1);
-    }
-
-    #[test]
-    fn glyphs_are_eight_rows_tall_so_a_cell_is_scale_times_that() {
-        // Pinned because the scroll distance and the cell grid both derive
-        // from it; the constant lives in the font's shape, not ours.
-        assert_eq!(GLYPH_HEIGHT, 8);
-        assert_eq!(CELL_HEIGHT, SCALE * GLYPH_HEIGHT);
     }
 }

@@ -12,6 +12,7 @@ members = [
     "crates/display",
     "crates/drivers/amdgpu",
     "crates/drivers/dimm",
+    "crates/drivers/dsn",
     "crates/drivers/ethernet",
     "crates/drivers/nvme",
     "crates/drivers/tpm",
@@ -22,10 +23,13 @@ members = [
     "crates/idle",
     "crates/inject",
     "crates/ipi",
+    "crates/kprobe",
     "crates/memory",
+    "crates/menu",
     "crates/nested",
     "crates/npt",
     "crates/ntos",
+    "crates/overlay",
     "crates/paging",
     "crates/partition",
     "crates/pci",
@@ -48,6 +52,7 @@ members = [
     "crates/xtask",
     "tools/apic-dump",
     "tools/debug-dump",
+    "tools/kprobe",
     "tools/mem-bench",
     "tools/mouse",
     "tools/ntos",
@@ -119,6 +124,7 @@ descriptors = { path = "crates/descriptors" }
 display = { path = "crates/display" }
 amdgpu = { path = "crates/drivers/amdgpu" }
 dimm = { path = "crates/drivers/dimm" }
+dsn = { path = "crates/drivers/dsn" }
 ethernet = { path = "crates/drivers/ethernet" }
 emulate = { path = "crates/emulate" }
 exits = { path = "crates/exits" }
@@ -132,7 +138,9 @@ hypercall = { path = "crates/hypercall" }
 idle = { path = "crates/idle" }
 inject = { path = "crates/inject" }
 ipi = { path = "crates/ipi" }
+kprobe = { path = "crates/kprobe" }
 memory = { path = "crates/memory" }
+menu = { path = "crates/menu" }
 # A guest running guests of its own: what it is told the extension can do, the
 # registers it programs it through, and whose exit each exit of its guests is.
 nested = { path = "crates/nested" }
@@ -142,6 +150,7 @@ npt = { path = "crates/npt" }
 # by the offsets of the kernel's own structures that a tool in the guest reads
 # out of its symbols.
 ntos = { path = "crates/ntos" }
+overlay = { path = "crates/overlay" }
 paging = { path = "crates/paging" }
 partition = { path = "crates/partition" }
 pci = { path = "crates/pci" }

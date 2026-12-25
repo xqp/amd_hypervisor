@@ -165,6 +165,22 @@ pub fn raise_nmi() -> Result<(), VlapicError> {
     doorbell::rouse()
 }
 
+/// Leaves this processor an interrupt that ends its next run of a guest as
+/// soon as it has begun, once whatever the entry injects has been delivered.
+///
+/// For the caller on its way into a guest, with interrupts masked: the ring
+/// stays pending until the entry, and the processor delivers an injected event
+/// before it recognizes one.
+///
+/// # Errors
+///
+/// [`VlapicError::NotInstalled`] before the doorbell was published, or
+/// [`VlapicError::Ipi`] if the ring could not be left, in which case the run
+/// goes on until something else ends it.
+pub fn end_next_run() -> Result<(), VlapicError> {
+    doorbell::rouse()
+}
+
 /// The task priority this processor's guest is running at.
 ///
 /// Out of the register page, which the guest writes without an exit while the

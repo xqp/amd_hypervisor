@@ -771,8 +771,28 @@ impl AddressSpace {
             let value = unsafe { at.as_ptr().read_volatile() };
             let permitted = value & !PageTableFlags::NO_EXECUTE.bits();
             // SAFETY: as above; the value written is again one aligned quadword
-            // of the same entry.
-            unsafe { at.as_ptr().write_volatile(permitted) };
+            // of the same entry. Write protection is lifted because firmware may
+            // map its tables read-only, and only for this one store: interrupts
+            // are off meanwhile, and the control register and the flags are put
+            // back as they were. The stack use of saving the flags is declared by
+            // leaving `nostack` out.
+            unsafe {
+                core::arch::asm!(
+                    "pushfq",
+                    "cli",
+                    "mov {saved}, cr0",
+                    "mov {temp}, {saved}",
+                    "btr {temp}, 16",
+                    "mov cr0, {temp}",
+                    "mov [{ptr}], {value}",
+                    "mov cr0, {saved}",
+                    "popfq",
+                    saved = out(reg) _,
+                    temp = out(reg) _,
+                    ptr = in(reg) at.as_ptr(),
+                    value = in(reg) permitted,
+                );
+            }
             tlb::flush(page.start_address());
         }
         Ok(())

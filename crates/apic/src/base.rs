@@ -37,6 +37,8 @@
 //! register page lives, and moving it would only mean that the hardware and
 //! every table describing it disagreed.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use processor::Features;
 use x86_64::{PhysAddr, registers::model_specific::Msr};
 
@@ -57,6 +59,15 @@ pub(crate) const GLOBAL_ENABLE: u64 = 1 << 11;
 /// Frame-aligned and no wider than a physical address, so the field is the
 /// whole of the register except the flags below it and the reserved bits above.
 const ADDRESS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+/// Whether any processor of the machine may present the model-specific
+/// interface.
+///
+/// Set before a processor's controller is taken there and whenever one is found
+/// there already, and never cleared, because no controller goes back. While it
+/// is clear every controller presents the register page, and [`in_x2apic`]
+/// answers without reading the register.
+static PROMOTED: AtomicBool = AtomicBool::new(false);
 
 /// What a controller currently is, out of the two bits that say so.
 ///
@@ -150,6 +161,11 @@ pub(crate) fn enter(mode: Mode) -> Result<Mode, ApicError> {
             continue;
         }
         let base = read().ok_or(ApicError::NoApic)?;
+        if next == State::X2Apic {
+            // Ahead of the write, so that no handler interrupting this
+            // processor after it finds the flag clear and reaches for the page.
+            PROMOTED.store(true, Ordering::SeqCst);
+        }
         // SAFETY: the value differs from what the register already holds only in
         // the two enable bits, and it names the next state along the order the
         // architecture defines transitions in — never the undefined combination,
@@ -168,7 +184,9 @@ pub(crate) fn enter(mode: Mode) -> Result<Mode, ApicError> {
 ///
 /// The register is the only per-processor record of a transition each processor
 /// makes for itself, which is what makes it the thing to ask before handing out
-/// anything that reaches a controller's registers.
+/// anything that reaches a controller's registers. A controller found in x2APIC
+/// is noted for [`in_x2apic`], which is what makes its answer hold for every
+/// handle handed out on the strength of this one.
 ///
 /// # Errors
 ///
@@ -177,18 +195,27 @@ pub(crate) fn enter(mode: Mode) -> Result<Mode, ApicError> {
 /// architecture does not define.
 pub(crate) fn state() -> Result<State, ApicError> {
     let base = read().ok_or(ApicError::NoApic)?;
-    State::of(base).ok_or(ApicError::UndefinedBase)
+    let state = State::of(base).ok_or(ApicError::UndefinedBase)?;
+    if state == State::X2Apic {
+        PROMOTED.store(true, Ordering::SeqCst);
+    }
+    Ok(state)
 }
 
 /// Whether this processor's controller answers through model-specific
 /// registers.
 ///
 /// The question every register access asks, and the reason it is asked at each
-/// one rather than remembered: a processor enters x2APIC for itself, while the
-/// machine runs, and a remembered answer taken before that would go on reaching
-/// a page the architecture has since made unavailable.
+/// one rather than remembered by a handle: a processor enters x2APIC for
+/// itself, while the machine runs, and an answer taken before that would go on
+/// reaching a page the architecture has since made unavailable.
+///
+/// The register is read only once some processor may have made that trip.
+/// Before that the answer is the same on all of them, and reading it would
+/// double the cost of every access — on a virtualized machine, by an exit of
+/// its own.
 pub(crate) fn in_x2apic() -> bool {
-    read().is_some_and(|base| base & X2APIC_ENABLE != 0)
+    PROMOTED.load(Ordering::Relaxed) && read().is_some_and(|base| base & X2APIC_ENABLE != 0)
 }
 
 /// Where this processor says its memory-mapped register page is, or `None` on a

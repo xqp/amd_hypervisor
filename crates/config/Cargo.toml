@@ -6,14 +6,76 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The switches a boot is started with, as the loader hands them over.
+handoff = { workspace = true }
 # The type of the seed: a configuration value is only as good as the
 # transform that consumes it, so the key and what it keys live together.
 spoof = { workspace = true }
 
 [features]
-# Lets the guest run guests of its own. Off until it has been validated
-# against every guest it has to support.
-nested = []
+# Minimal nested-SVM support: lets the guest run guests of its own without
+# advertising optional nested extensions.
+# On its own it is too little for KVM as the guest's hypervisor, which needs
+# `nested-npt` or `nested-next-rip` beside it.
+nested-base = []
+
+# Advertises nested paging (NPT) for the guest's guests and sets aside the
+# frames to compose their tables.
+nested-npt = ["nested-base"]
+
+# Advertises guest-mode execute trap (GMET) on composed nested page tables.
+nested-gmet = ["nested-npt"]
+
+# Advertises supervisor shadow-stack checks on composed nested page tables.
+nested-sss = ["nested-npt"]
+
+# Advertises next-RIP save on intercepted instructions for the guest's guests.
+# KVM needs it wherever it runs without nested paging: it then intercepts
+# INVPCID, which its own decoder does not know, so without the saved address it
+# cannot step over the instruction and stops its guest with an emulation failure.
+nested-next-rip = ["nested-base"]
+
+# Advertises LBR virtualization for the guest's guests.
+nested-lbr = ["nested-base"]
+
+# Advertises VMCB clean bits for the guest's guests.
+nested-vmcb-clean = ["nested-base"]
+
+# Advertises per-ASID TLB flushes for the guest's guests.
+nested-flush-by-asid = ["nested-base"]
+
+# Advertises decode assists for the guest's guests.
+nested-decode-assists = ["nested-base"]
+
+# Advertises the PAUSE intercept filter for the guest's guests.
+nested-pause-filter = ["nested-base"]
+
+# Advertises the PAUSE intercept filter threshold for the guest's guests.
+nested-pause-filter-threshold = ["nested-pause-filter"]
+
+# Advertises virtual GIF for the guest's guests.
+nested-vgif = ["nested-base"]
+
+# Advertises virtual NMI for the guest's guests.
+nested-vnmi = ["nested-base"]
+
+# Lets the guest run guests of its own with every supported nested extension.
+# Off until selected at build time.
+nested = [
+    "nested-base",
+    "nested-npt",
+    "nested-gmet",
+    "nested-sss",
+    "nested-next-rip",
+    "nested-lbr",
+    "nested-vmcb-clean",
+    "nested-flush-by-asid",
+    "nested-decode-assists",
+    "nested-pause-filter",
+    "nested-pause-filter-threshold",
+    "nested-vgif",
+    "nested-vnmi",
+]
 
 # Gives the guest a TPM 2.0 of the hypervisor's own, in place of the machine's.
 vtpm = []
@@ -21,6 +83,10 @@ vtpm = []
 # Shadows the machine's USB host controllers so that pulzar can add a mouse of
 # its own to what the guest sees.
 xhci = []
+
+# Renders a guest-invisible live hypervisor overlay over QEMU Bochs VGA or
+# AMD DCN display engines.
+overlay = []
 
 # Leaves the machine's SMBus controllers and DIMM identities untouched.
 dimm = []

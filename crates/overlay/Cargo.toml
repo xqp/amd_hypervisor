@@ -1,0 +1,25 @@
+[package]
+name = "overlay"
+description = "Guest-invisible live hypervisor overlay over QEMU Bochs VGA and AMD DCN display engines"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bitfield-struct = { workspace = true }
+clock = { workspace = true }
+cpu = { workspace = true }
+emulate = { workspace = true }
+handoff = { workspace = true }
+log = { workspace = true }
+noto-sans-mono-bitmap = { workspace = true }
+npt = { workspace = true }
+paging = { workspace = true }
+partition = { workspace = true }
+pci = { workspace = true }
+spin = { workspace = true }
+svm = { workspace = true }
+x86_64 = { workspace = true }
+
+[lints]
+workspace = true

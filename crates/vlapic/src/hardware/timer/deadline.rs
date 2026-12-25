@@ -357,7 +357,7 @@ mod tests {
                         HandBack::Now(Restart::Stopped)
                     );
                     assert_eq!(
-                        plan(Some(NOW + 1000), &timer, NOW, rates(), false),
+                        plan(Some(NOW + 1000), &timer, NOW, rates(), false, false),
                         Plan::Arm(NOW + 1000)
                     );
                 }
@@ -374,7 +374,7 @@ mod tests {
         timer.set_deadline(rebased).expect("deadline mode");
         assert_eq!(timer.next(rates()), Some(1500));
         assert_eq!(
-            plan(Some(1400), &timer, NOW, rates(), false),
+            plan(Some(1400), &timer, NOW, rates(), false, false),
             Plan::Arm(1400)
         );
         assert_eq!(

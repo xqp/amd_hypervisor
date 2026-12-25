@@ -317,7 +317,7 @@ impl Nested {
         if !interrupts.virtual_gif_enable() {
             self.svm.set_gif(gif);
             let control = vcpu.primary_control_mut();
-            let exceptions = if gif {
+            let exceptions = if gif && !self.kprobe.active {
                 control.intercept_exceptions.without(Vector::DEBUG)
             } else {
                 control.intercept_exceptions.with(Vector::DEBUG)

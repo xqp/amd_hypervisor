@@ -33,6 +33,16 @@
 //! guest's interrupt flag is clear, nothing opens until it is set, and the
 //! interrupt goes in at the first exit after that, or the window.
 //!
+//! An event the entry carries goes in before any of the guest's own is told of
+//! as an exit. The processor delivers what a `VMRUN` injects before it
+//! recognizes an interrupt, and a hypervisor may count on it: one with more to
+//! give its guest than one entry carries sends itself an interrupt and enters,
+//! to be back as soon as the first event is in. Told of the interrupt with the
+//! event handed back undelivered, it would do the same again, and its guest
+//! would never run. So the guest's guest is entered with the event and an
+//! interrupt of this hypervisor's waiting, and the guest is told at the entry
+//! after it.
+//!
 //! An `INIT` the guest's processor is sent while its guest runs is taken as
 //! the architecture takes one with the global interrupt flag set, which it is
 //! while a guest runs: an exit of the guest's guest where the guest intercepts
@@ -300,6 +310,15 @@ pub(crate) enum Decision {
     Nothing,
 }
 
+impl Decision {
+    /// Whether this is put off until the guest's guest has been given
+    /// `injected`, the event its block injects: an exit is, because the
+    /// processor delivers an injected event before it takes one.
+    const fn waits_for(self, injected: Event) -> bool {
+        matches!(self, Self::Exit(_)) && injected.valid()
+    }
+}
+
 /// Which event of the guest's goes into its guest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -338,6 +357,12 @@ impl Nested {
             return Ok(entered);
         }
         let decision = self.decide(vcpu, pending, slot, false);
+        // Where the interrupt that ends the run cannot be left, the guest is
+        // told now: its guest standing still beats its own interrupt waiting
+        // for as long as its guest cares to run.
+        if decision.waits_for(vcpu.control().event_injection) && vlapic::end_next_run().is_ok() {
+            return Ok(Entered::Inner);
+        }
         match decision {
             Decision::Exit(code) => {
                 let interrupted = self.undelivered(vcpu, slot);
@@ -880,7 +905,8 @@ mod tests {
     };
 
     use super::{
-        Gate, Intercepted, Interrupted, PAGE_FAULT, Request, Virtualized, WINDOW, intercepted_exit,
+        Decision, Gate, Intercepted, Interrupted, Kind, PAGE_FAULT, Request, Virtualized, WINDOW,
+        intercepted_exit,
     };
 
     /// The two exceptions whose interrupted delivery needs a sequential RIP.
@@ -1007,6 +1033,24 @@ mod tests {
                 Err(error)
             );
             assert_eq!(resolved, 1);
+        }
+    }
+
+    #[test]
+    fn an_exit_waits_for_the_event_the_entry_carries_and_nothing_else_does() {
+        let event = Event::interrupt(Vector::new(0xEC));
+        for code in [ExitCode::INTR, ExitCode::NMI] {
+            assert!(Decision::Exit(code).waits_for(event));
+            assert!(!Decision::Exit(code).waits_for(Event::none()));
+            assert!(!Decision::Exit(code).waits_for(event.with_valid(false)));
+        }
+        for decision in [
+            Decision::Inject(Kind::Nmi),
+            Decision::Inject(Kind::Interrupt),
+            Decision::Window,
+            Decision::Nothing,
+        ] {
+            assert!(!decision.waits_for(event));
         }
     }
 

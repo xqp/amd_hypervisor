@@ -24,7 +24,7 @@ use config::{VTPM, serial_seed};
 use handoff::Handoff;
 use log::{info, warn};
 use npt::{BACKED, Change};
-use paging::{AddressSpace, CacheType, DirectMap, PagingError, Protection, chunk};
+use paging::{AddressSpace, CacheType, DirectMap, PagingError, Protection, as_usize, chunk};
 use partition::{Partition, PartitionError};
 use smbios::{ENTRY_BYTES, EditPlan, SmbiosError, SmbiosTable, v2_entry, v3_entry};
 use thiserror::Error;
@@ -208,18 +208,25 @@ fn apply(
             "smbios: the table at {:#x} lies past the direct map, so its pages are carried",
             named.table().as_u64(),
         );
-        let owed = carry(space, map, partition, &named, &plan, &bytes)?;
+        let owed = carry(space, map, partition, &named, &plan)?;
         return Ok((owed, Some(named.table())));
     }
+    let first_page = named.table().align_down(chunk::FRAME_SIZE);
+    let within = as_usize(named.table().as_u64() % chunk::FRAME_SIZE);
+    let pages = (within + plan.walked_len()).div_ceil(PAGE);
     let mut in_place = true;
-    for page in 0..plan.walked_len().div_ceil(PAGE) {
-        let at = page_at(named.table(), page)?;
-        match writable(map, at) {
+    for page in 0..pages {
+        let probe = if page == 0 {
+            named.table()
+        } else {
+            page_at(first_page, page)?
+        };
+        match writable(map, probe) {
             Ok(true) => {}
             Ok(false) => {
                 info!(
                     "smbios: the page at {:#x} of the table at {:#x} does not take a write, so its pages are carried",
-                    at.as_u64(),
+                    probe.as_u64(),
                     named.table().as_u64(),
                 );
                 in_place = false;
@@ -245,13 +252,17 @@ fn apply(
         );
         return Ok((Change::None, Some(named.table())));
     }
-    let owed = carry(space, map, partition, &named, &plan, &bytes)?;
+    let owed = carry(space, map, partition, &named, &plan)?;
     Ok((owed, Some(named.table())))
 }
 
 /// Carries the table's walked pages into fresh frames of the chunk, the
 /// edits' bytes applied as each page copies, and points the guest's own
 /// address of each page at the frame carrying it.
+///
+/// Each carried page is aligned down to a 4 KiB frame boundary and populated
+/// from the full physical page so firmware bytes before an unaligned table
+/// start or past its end remain intact.
 ///
 /// The carried registry is the whole budget this and the alternative
 /// `vtpm` build's own carried pages share, so the latter's worst claim —
@@ -272,20 +283,37 @@ fn carry(
     partition: &Partition,
     named: &SmbiosTable,
     plan: &EditPlan,
-    bytes: &[u8],
 ) -> Result<Change, Error> {
-    let pages = plan.walked_len().div_ceil(PAGE);
+    let first_page = named.table().align_down(chunk::FRAME_SIZE);
+    let within = as_usize(named.table().as_u64() % chunk::FRAME_SIZE);
+    let pages = (within + plan.walked_len()).div_ceil(PAGE);
     let reserved = if VTPM { VTPM_CARRIED } else { 0 };
     if pages + reserved > BACKED {
         return Err(Error::Carriage(pages));
     }
 
-    // One frame per page: a rounded run larger than a page would own
-    // frames the allocator cannot give back page-wise once a later page
-    // refuses, and each page's copy and edits are their own unit this
-    // way.
-    let mut fresh = Vec::with_capacity(pages);
-    for _ in 0..pages {
+    // Read every full 4 KiB source page before allocating backing frames so a
+    // read failure leaves no frames to unwind, and bytes surrounding an
+    // unaligned table stay intact.
+    let mut copies = Vec::with_capacity(pages);
+    let mut needed = 0;
+    for page in 0..pages {
+        let at = page_at(first_page, page)?;
+        let existing = partition.backing(at);
+        if existing.is_none() {
+            needed += 1;
+        }
+        let mut copy = alloc::vec![0u8; PAGE];
+        read_span(space, map, existing.unwrap_or(at), &mut copy)?;
+        apply_page_edits(at, named.table(), plan, &mut copy);
+        copies.push((at, existing, copy));
+    }
+
+    // One frame per newly carried page: a rounded run larger than a page would
+    // own frames the allocator cannot give back page-wise once a later page
+    // refuses, and each page's copy and edits are their own unit this way.
+    let mut fresh = Vec::with_capacity(needed);
+    for _ in 0..needed {
         match space.frames().allocate(0) {
             Ok(frame) => fresh.push(frame),
             Err(error) => {
@@ -303,39 +331,27 @@ fn carry(
     }
 
     let mut owed = Change::None;
-    for (page, frame) in fresh.iter().enumerate() {
-        let at = page_at(named.table(), page)?;
-        let from = page * PAGE;
-        let past = ((page + 1) * PAGE).min(bytes.len());
-        // SAFETY: the frame is the chunk's own RAM, whose pages the direct
-        // map covers, and the copy is bytes of the walked extent — copied
-        // first, displaced in place where the plan raises them, and
-        // referenced by nothing else until this loop's own backing hands
-        // the page to the guest's tables.
-        unsafe { map.write(frame.start_address(), &bytes[from..past]) }?;
-        for edit in plan.edits() {
-            let edit_at = edit.at();
-            let edit_end = edit_at + edit.replacement().len();
-            let inside = from.max(edit_at);
-            let until = past.min(edit_end);
-            if inside < until {
-                let piece = &edit.replacement()[inside - edit_at..until - edit_at];
-                let fresh_at =
-                    PhysAddr::new_truncate(frame.start_address().as_u64() + (inside - from) as u64);
-                // SAFETY: the frame is the chunk's own RAM inside the
-                // direct map's coverage, holding bytes no reference into
-                // until this loop's own backing hands the page to the
-                // guest's tables below.
-                unsafe { map.write(fresh_at, piece) }?;
-            }
+    let mut next_frame = 0;
+    for (at, existing, copy) in &copies {
+        if let Some(backing) = *existing {
+            // SAFETY: `backing` is an owned chunk frame already backing `at`,
+            // written only during single-core BSP bring-up before guest entry.
+            unsafe { map.write(backing, copy) }?;
+            continue;
         }
-        match partition.back(space, at, frame.start_address()) {
+        let frame = fresh[next_frame];
+        next_frame += 1;
+        // SAFETY: the frame is the chunk's own RAM, whose pages the direct
+        // map covers, holding a complete 4 KiB page copy with this plan's
+        // edits applied; nothing references it until `partition.back` below.
+        unsafe { map.write(frame.start_address(), copy) }?;
+        match partition.back(space, *at, frame.start_address()) {
             Ok(made_stricter) => owed = owed.and(made_stricter),
             Err(refused) => {
-                for (index, frame) in fresh[page..].iter().enumerate() {
+                for (index, frame) in fresh[next_frame - 1..].iter().enumerate() {
                     // A table-fill failure can occur after the backing frame
                     // was recorded; a later NPT fault still refers to it.
-                    if index == 0 && partition.backing(at) == Some(frame.start_address()) {
+                    if index == 0 && partition.backing(*at) == Some(frame.start_address()) {
                         continue;
                     }
                     if let Err(forgotten) = space.frames().release(*frame, 0) {
@@ -350,10 +366,31 @@ fn carry(
         }
     }
     info!(
-        "smbios: the identity of the table at {:#x} is carried through {pages} fresh pages",
+        "smbios: the identity of the table at {:#x} is carried through {pages} pages from {:#x}",
         named.table().as_u64(),
+        first_page.as_u64(),
     );
     Ok(owed)
+}
+
+/// Applies every edit from `plan` that intersects the 4 KiB guest page at
+/// `page_base` into `copy`.
+fn apply_page_edits(page_base: PhysAddr, table_base: PhysAddr, plan: &EditPlan, copy: &mut [u8]) {
+    let page_start = page_base.as_u64();
+    let page_end = page_start + PAGE as u64;
+    for edit in plan.edits() {
+        let edit_start = table_base.as_u64() + edit.at() as u64;
+        let edit_end = edit_start + edit.replacement().len() as u64;
+        let inside = page_start.max(edit_start);
+        let until = page_end.min(edit_end);
+        if inside < until {
+            let src_from = as_usize(inside - edit_start);
+            let src_to = as_usize(until - edit_start);
+            let dst_from = as_usize(inside - page_start);
+            copy[dst_from..dst_from + (src_to - src_from)]
+                .copy_from_slice(&edit.replacement()[src_from..src_to]);
+        }
+    }
 }
 
 /// Says whether one byte of the table takes a write this image makes and

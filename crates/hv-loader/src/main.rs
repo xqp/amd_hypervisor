@@ -1,24 +1,28 @@
 //! First-stage UEFI loader for the pulzar hypervisor.
 //!
 //! Firmware starts this image; it ends by jumping into the hypervisor image
-//! with an address space of pulzar's own making. In between it does six
+//! with an address space of pulzar's own making. In between it does seven
 //! things, in this order and for these reasons:
 //!
 //! 1. Captures the state firmware was running with, before anything else at
 //!    all. Every register in it is one the steps below overwrite, and none can
 //!    be read back afterwards.
-//! 2. Reserves the one chunk of physical memory pulzar will own. It has to
+//! 2. Settles which guest to start and which parts of the hypervisor to go
+//!    without: as it was last chosen, or as somebody who presses a key chooses
+//!    now in the boot menu. Before anything that takes a reading of the
+//!    machine, because a menu can stay open for as long as it likes.
+//! 3. Reserves the one chunk of physical memory pulzar will own. It has to
 //!    happen before the memory map is captured, so the chunk appears in the map
 //!    as reserved rather than as memory something might hand out again.
-//! 3. Loads the guest image without starting it, retaining the resulting image
+//! 4. Loads the guest image without starting it, retaining the resulting image
 //!    handle for the guest portal.
-//! 4. Captures firmware's memory map into the chunk, because the address space
+//! 5. Captures firmware's memory map into the chunk, because the address space
 //!    is sized from it and because firmware's own copy lives in memory the
 //!    hypervisor will lose.
-//! 5. Loads, relocates and maps the hypervisor image at a randomized high-half
+//! 6. Loads, relocates and maps the hypervisor image at a randomized high-half
 //!    address, alongside a guarded stack, a direct map of physical memory and a
 //!    window for explicit mappings.
-//! 6. Publishes a [`Handoff`] describing all of it, with the captured firmware
+//! 7. Publishes a [`Handoff`] describing all of it, with the captured firmware
 //!    state beside it in the chunk, and jumps with the new address space
 //!    active.
 //!
@@ -37,13 +41,18 @@ mod error;
 mod firmware;
 mod image;
 
+extern crate alloc;
+
+use alloc::vec::Vec;
 use core::{arch::asm, convert::Infallible, ptr::NonNull};
 
 use clock::Wall;
-use handoff::Handoff;
+use handoff::{Handoff, OFFER_SECTION, Offer, Switches};
 use log::{error, info, warn};
+use menu::{Guest, Menu, Saved};
 use paging::{
-    AddressSpace, CacheType, DirectMap, PagingError, Protection, Ram, Stack, buddy, chunk,
+    AddressSpace, CacheType, DirectMap, PagingError, Protection, Ram, Stack, as_usize, buddy,
+    chunk,
     kaslr::{self, Entropy, Placement},
 };
 use snapshot::FirmwareContext;
@@ -55,7 +64,10 @@ use x86_64::{
 
 use crate::{
     error::LoaderError,
-    firmware::{ImageFile, Loader, Memory, Reserved, Survey},
+    firmware::{
+        Found, ImageFile, Loader, Memory, Reserved, Survey,
+        console::{self, Console},
+    },
     image::{Image, ImageError},
 };
 
@@ -69,20 +81,6 @@ use crate::{
 /// [`chunk::FRAME_SIZE`] because narrowing that `u64` is not a `const`
 /// operation.
 const PROBE_BYTES: usize = 4096;
-
-/// Pages of the hypervisor's initial stack: 128 KiB, with an unmapped guard
-/// page below and above.
-///
-/// Sized for what composing the guest costs rather than for what the code looks
-/// like it should cost. The one guest is a several-kilobyte value — its
-/// description of the guest's memory holds the region set inline, and the set
-/// of devices answering for those regions holds a slot per region name — and it
-/// is built, returned and moved into the cell that keeps it, which in a build
-/// with no inlining is that value again in every frame of the chain. Measured
-/// at sixty-nine kilobytes on the deepest of them, against the sixty-four this
-/// used to be: the overflow landed on the guard page below, which is the one
-/// way it could have been anything but silent.
-const CORE_STACK_PAGES: u64 = 32;
 
 /// Bytes of stack the entry point's calling convention expects to find already
 /// reserved.
@@ -147,14 +145,14 @@ fn main() -> Status {
     // it stopped. The identity map still stands, so the bytes are reachable at
     // their physical address and need no mapping of ours.
     let screen = firmware::framebuffer();
-    serial::offer_screen(&screen, screen.base);
+    let screen_attached = serial::offer_screen(&screen, screen.base);
     info!("loader: pulzar hv-loader starting");
-    if screen.usable() {
+    if screen_attached {
         info!(
             "loader: console frame buffer at {:#x}, {}x{}, logging attached",
             screen.base, screen.width, screen.height
         );
-    } else {
+    } else if !screen.usable() {
         warn!("loader: no usable console screen; logging stays on the ports");
     }
     firmware.describe("loader");
@@ -163,6 +161,12 @@ fn main() -> Status {
         Ok(never) => match never {},
         Err(error) => {
             error!("loader: boot failed: {error}");
+            // Firmware can repaint the console as soon as the loader returns.
+            if screen_attached && log::log_enabled!(log::Level::Error) {
+                const ERROR_DISPLAY_TIME: core::time::Duration =
+                    core::time::Duration::from_secs(10);
+                uefi::boot::stall(ERROR_DISPLAY_TIME);
+            }
             error.status()
         }
     }
@@ -179,6 +183,7 @@ fn boot(
     firmware: &FirmwareContext,
     screen: handoff::Framebuffer,
 ) -> Result<Infallible, LoaderError> {
+    let chosen = choose(offered()?)?;
     // Read before anything slow, so the gap between this reading and the
     // hypervisor's own clock coming up is as small as the loader can make it.
     let boot_wall = firmware::wall_clock();
@@ -197,7 +202,7 @@ fn boot(
         reserved.trampoline
     );
 
-    let guest = firmware::load_guest()?;
+    let guest = firmware::load_guest(&chosen.guest)?;
     info!(
         "loader: guest image loaded as {:#x}",
         wide(guest.handle.as_ptr() as usize)
@@ -258,6 +263,7 @@ fn boot(
         placement,
         boot_wall,
         screen,
+        switches: chosen.switches,
     };
     let handoff = publish(&space, inputs, firmware)?;
     // The guest starts at the portal's physical address under firmware's own
@@ -280,6 +286,133 @@ fn boot(
     unsafe { enter(space.root(), stack_top, entry, handoff) }
 }
 
+/// What this boot is: the guest it starts, and the switches it goes with.
+struct Chosen {
+    guest: Found,
+    switches: Switches,
+}
+
+/// The switches the hypervisor image offers, out of its own file.
+///
+/// None of an image that says nothing about them, which the menu then does not
+/// show any of.
+///
+/// # Errors
+///
+/// As [`probe`], and [`LoaderError::Firmware`] or [`LoaderError::ShortRead`] if
+/// the image cannot be read.
+fn offered() -> Result<Switches, LoaderError> {
+    let mut file = ImageFile::open()?;
+    let image = probe(&mut file)?;
+    let mut offer = [0; Offer::SIZE];
+    let section = image
+        .sections()
+        .iter()
+        .find(|section| section.name() == OFFER_SECTION && section.file_size >= wide(offer.len()));
+    let offered = match section {
+        Some(section) => {
+            file.read_exact(section.file_offset, &mut offer)?;
+            Offer::read(&offer)
+        }
+        None => None,
+    };
+    if offered.is_none() {
+        warn!("loader: the hypervisor image does not say what it can go without");
+    }
+    Ok(offered.unwrap_or_default())
+}
+
+/// Settles what this boot is, with the switches in `offered` to choose from.
+///
+/// Neither the settings nor the menu are worth a boot: where either fails, the
+/// boot goes on without it.
+///
+/// # Errors
+///
+/// [`LoaderError::GuestImageMissing`] or [`LoaderError::GuestImageAmbiguous`]
+/// if it is not clear which guest to start and nobody chose one, or
+/// [`LoaderError::Firmware`] if the machine's volumes cannot be searched.
+fn choose(offered: Switches) -> Result<Chosen, LoaderError> {
+    let found = firmware::find_guests()?;
+    let guests: Vec<Guest> = found.iter().map(|found| found.guest).collect();
+    let saved = firmware::read_settings().unwrap_or_else(|error| {
+        warn!("loader: going on without the boot menu's settings: {error}");
+        Saved::default()
+    });
+    let wanted = !guests.is_empty()
+        && console::asked().unwrap_or_else(|error| {
+            warn!("loader: nobody can ask for the boot menu: {error}");
+            false
+        });
+    let answer = if wanted {
+        ask(&guests, &saved, offered).unwrap_or_else(|error| {
+            warn!("loader: going on without the boot menu: {error}");
+            None
+        })
+    } else {
+        None
+    };
+    let (guest, saved) = match answer {
+        Some(answer) => answer,
+        None => (saved.resolve(&guests, firmware::BUILT_FOR)?, saved),
+    };
+    let switches = offered.difference(saved.off);
+    info!("loader: booting with {switches:?} of {offered:?}");
+    Ok(Chosen {
+        guest: found[guest],
+        switches,
+    })
+}
+
+/// Shows the boot menu, keeps what was chosen in it for the next boot, and
+/// answers it with the index of the guest among `guests` — or answers `None`
+/// if the menu was left.
+///
+/// Where it cannot be kept the menu says so and stays, and choosing again boots
+/// all the same.
+///
+/// # Errors
+///
+/// [`LoaderError::Firmware`] if the menu cannot be shown.
+fn ask(
+    guests: &[Guest],
+    saved: &Saved,
+    offered: Switches,
+) -> Result<Option<(usize, Saved)>, LoaderError> {
+    let mut console = Console::open()?;
+    let mut menu = Menu::new(
+        guests.to_vec(),
+        saved.resolve(guests, firmware::BUILT_FOR).unwrap_or(0),
+        offered,
+        offered.difference(saved.off),
+        console.size(),
+    );
+    let mut refused = false;
+    let answer = loop {
+        let Some(guest) = console.show(&mut menu)? else {
+            break None;
+        };
+        let answer = Saved {
+            guest: Some(guests[guest]),
+            // What this image does not offer stays as it was, for one that does.
+            off: saved.off.difference(offered) | offered.difference(menu.switches()),
+        };
+        if refused || answer == *saved {
+            break Some((guest, answer));
+        }
+        match firmware::write_settings(&answer) {
+            Ok(()) => break Some((guest, answer)),
+            Err(error) => {
+                warn!("loader: the boot menu's settings are not kept: {error}");
+                refused = true;
+                menu.say("These settings could not be saved. Choose again to boot anyway.".into());
+            }
+        }
+    };
+    console.close()?;
+    Ok(answer)
+}
+
 /// Copies firmware's memory map into the chunk's metadata region.
 ///
 /// # Errors
@@ -288,7 +421,7 @@ fn boot(
 /// [`LoaderError::NotInMemoryMap`] if the map does not describe the chunk, or
 /// whatever [`firmware::capture_memory_map`] reports.
 fn survey_memory(chunk_base: PhysAddr) -> Result<Survey, LoaderError> {
-    let capacity = bytes(chunk::MEMORY_MAP_SIZE) / size_of::<MemoryDescriptor>();
+    let capacity = as_usize(chunk::MEMORY_MAP_SIZE) / size_of::<MemoryDescriptor>();
     let destination = identity_ptr::<MemoryDescriptor>(chunk_base + chunk::MEMORY_MAP_OFFSET)?;
     // SAFETY: the destination is the chunk's memory-map region, `MEMORY_MAP_SIZE`
     // bytes long and owned by nothing else — no allocator ever hands out the
@@ -365,6 +498,7 @@ struct HandoffInputs {
     placement: Placement,
     boot_wall: Option<Wall>,
     screen: handoff::Framebuffer,
+    switches: Switches,
 }
 
 /// Places the hypervisor image and its stack in the new address space.
@@ -394,7 +528,7 @@ fn load(
     // otherwise leave a writable alias of the hypervisor's own code.
     space.protect_direct_map(phys, span, Protection::ReadOnly)?;
 
-    let stack = space.allocate_stack(CORE_STACK_PAGES)?;
+    let stack = space.allocate_stack(chunk::HOST_STACK_PAGES)?;
     info!(
         "loader: hypervisor stack {:#x}..{:#x}, guard page on either side",
         stack.bottom(),
@@ -413,8 +547,8 @@ fn load(
 /// protection over it be tightened by changing flags instead of splitting the
 /// large page that describes it.
 fn image_order(size: u64) -> usize {
-    let pages = bytes(size.div_ceil(chunk::FRAME_SIZE));
-    let large = bytes(Size2MiB::SIZE / chunk::FRAME_SIZE);
+    let pages = as_usize(size.div_ceil(chunk::FRAME_SIZE));
+    let large = as_usize(Size2MiB::SIZE / chunk::FRAME_SIZE);
     buddy::order_for(pages).max(buddy::order_for(large))
 }
 
@@ -440,14 +574,14 @@ fn write_image(
     // reference; it is at least `image.size()` bytes long, and firmware's active
     // address space maps every byte of it read-write at its physical address.
     let destination =
-        unsafe { NonNull::slice_from_raw_parts(pointer, bytes(image.size())).as_mut() };
+        unsafe { NonNull::slice_from_raw_parts(pointer, as_usize(image.size())).as_mut() };
 
     // Every section lies inside the image's own span, which `Image::parse`
     // established, so each slice below is in range.
-    file.read_exact(0, &mut destination[..bytes(image.header_bytes())])?;
+    file.read_exact(0, &mut destination[..as_usize(image.header_bytes())])?;
     for section in image.sections() {
-        let start = bytes(section.offset);
-        let end = start + bytes(section.file_size);
+        let start = as_usize(section.offset);
+        let end = start + as_usize(section.file_size);
         file.read_exact(section.file_offset, &mut destination[start..end])?;
     }
     image.relocate(destination, base.as_u64())?;
@@ -538,6 +672,7 @@ fn publish(
         placement,
         boot_wall,
         screen,
+        switches,
     } = inputs;
     let chunk_base = reserved.chunk;
     let context = chunk_base + chunk::FIRMWARE_CONTEXT_OFFSET;
@@ -548,7 +683,7 @@ fn publish(
     let handoff = Handoff {
         magic: Handoff::MAGIC,
         version: Handoff::VERSION,
-        size: narrow(size_of::<Handoff>()),
+        size: narrow(size_of::<Handoff>())?,
         system_table: system_table.as_ptr(),
         loader_image_handle: loader.handle.as_ptr(),
         loader_image_base: loader.base,
@@ -567,8 +702,8 @@ fn publish(
         stack_base: hypervisor.stack.bottom().as_u64(),
         stack_size: hypervisor.stack.pages() * chunk::FRAME_SIZE,
         memory_map: direct(space, chunk_base + chunk::MEMORY_MAP_OFFSET)?.as_u64(),
-        memory_map_entries: narrow(memory.entries),
-        memory_map_entry_size: narrow(size_of::<MemoryDescriptor>()),
+        memory_map_entries: narrow(memory.entries)?,
+        memory_map_entry_size: narrow(size_of::<MemoryDescriptor>())?,
         top_of_ram: memory.top_of_ram,
         acpi_rsdp: firmware::acpi_rsdp(),
         // Read at the start of the boot, before the slow image and page table
@@ -580,6 +715,7 @@ fn publish(
         framebuffer: screen,
         smbios3_entry,
         smbios_entry: legacy_entry,
+        switches: switches.bits(),
     };
 
     let pointer = identity_ptr::<FirmwareContext>(context)?;
@@ -678,17 +814,6 @@ fn entropy() -> Entropy {
     })
 }
 
-/// A byte count as a `usize`.
-///
-/// # Panics
-///
-/// Never on this target, where `usize` is as wide as the `u64` the paging
-/// subsystem counts bytes in. Ending the boot is the right response if that
-/// ever stops holding, and it would happen before the hypervisor runs.
-pub(crate) fn bytes(value: u64) -> usize {
-    usize::try_from(value).expect("a byte count must fit a usize on this target")
-}
-
 /// A count or address as a `u64`.
 pub(crate) fn wide(value: usize) -> u64 {
     value as u64
@@ -696,10 +821,11 @@ pub(crate) fn wide(value: usize) -> u64 {
 
 /// A count as a `u32`, for the handoff's narrow fields.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Never for the counts it is used on: a structure size, and a descriptor count
-/// the chunk's memory-map region bounds to a few thousand.
-fn narrow(value: usize) -> u32 {
-    u32::try_from(value).expect("a handoff count must fit a u32")
+/// [`LoaderError::HandoffCount`] if the count is wider than the field, which
+/// neither a structure size nor the descriptors the chunk's memory-map region
+/// holds come near.
+fn narrow(value: usize) -> Result<u32, LoaderError> {
+    u32::try_from(value).map_err(|_| LoaderError::HandoffCount { count: value })
 }

@@ -341,7 +341,11 @@ impl Enclave {
             };
             // Only a virtualized PMU excludes service guests. Pass-through
             // leaves physical counting uninterrupted, here as everywhere else.
-            if pmu::ENABLED { pmu::quiet(run) } else { run() }
+            if pmu::enabled() {
+                pmu::quiet(run)
+            } else {
+                run()
+            }
         };
         // SAFETY: the caller guarantees `enable` ran here. Nothing the slice
         // runs writes `XCR0`: the guest's `XSETBV` exits and is a fault, and

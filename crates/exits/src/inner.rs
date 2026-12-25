@@ -43,6 +43,7 @@ use crate::{
     deliver::Deliver,
     extension, hypercall,
     instruction::{self, Completion},
+    kprobe,
     msr::Virtualization,
     mtrr::Mtrrs,
     npf,
@@ -58,6 +59,8 @@ pub(crate) struct Guest<'a> {
     pub(crate) pending: &'a mut Pending,
     /// The guest's registers of the extension, where it may not use it.
     pub(crate) virtualization: &'a mut Virtualization,
+    /// The guest's processor's `CPUID` answers that never change.
+    pub(crate) fixed: &'a mut cpuid::Fixed,
     /// The guest's memory-type ranges.
     pub(crate) mtrrs: &'a mut Mtrrs,
     /// The counts of the guest's own exits on this processor, which a dump
@@ -66,6 +69,8 @@ pub(crate) struct Guest<'a> {
     /// This processor's share of what is known of the address spaces the
     /// guest's guest loads.
     pub(crate) ntos: &'a mut ntos::Cpu,
+    /// Per-processor hardware-breakpoint kprobe shadow and return state.
+    pub(crate) kprobe: &'a mut ::kprobe::Cpu,
     /// The monitor the guest's processor has, which its guest's `MONITOR`
     /// arms.
     pub(crate) monitor: &'a mut Monitor,
@@ -250,13 +255,7 @@ fn perform(
         // processor shuts down with it: what a machine resets for, and what
         // this one stops and reports.
         Answer::Shutdown => stop::stop(partition, Some(nested), vcpu, Cause::InnerShutdown),
-        Answer::Cpuid => completed(
-            vcpu,
-            partition,
-            running,
-            raised,
-            |vcpu, raised, completed| cpuid::exit(vcpu, Some(nested.view()), raised, completed),
-        ),
+        Answer::Cpuid => identify(nested, vcpu, guest, running, raised),
         Answer::Recalled(recalled) => completed(
             vcpu,
             partition,
@@ -307,6 +306,19 @@ fn perform(
             },
         ),
         Answer::AddressSpace => load_address_space(vcpu, partition, running, guest.ntos, raised),
+        Answer::KprobeDebug => {
+            kprobe_debug(nested, slot, vcpu, partition, running, guest.kprobe, raised)?
+        }
+        Answer::KprobeDr { register, write } => kprobe_dr(
+            nested,
+            slot,
+            vcpu,
+            partition,
+            running,
+            (register, write),
+            guest.kprobe,
+            raised,
+        )?,
         Answer::Window => {
             nested.close_window(vcpu, slot);
             Flow::Resume
@@ -316,6 +328,84 @@ fn perform(
         }
         Answer::PageFault => npf::exit(vcpu, partition, None, raised),
     })
+}
+
+/// Handles an intercepted `#DB` exit from an L2 guest while L0 kprobes are
+/// armed, reflecting or injecting any remaining guest debug condition.
+fn kprobe_debug(
+    nested: &mut Nested,
+    slot: AuxiliarySlot,
+    vcpu: &mut Vcpu,
+    partition: &Partition,
+    running: Option<NestedTables>,
+    kprobe: &mut ::kprobe::Cpu,
+    raised: &mut Raised,
+) -> Result<Flow, NestedError> {
+    let code = vcpu.control().exit_code;
+    if kprobe::debug_exit(vcpu, partition, running, kprobe) {
+        if nested.reflects(slot, code) {
+            let exit = ExitInfo::reported(vcpu.control());
+            nested.reflect(vcpu, partition, slot, exit)?;
+        } else {
+            raised.exception(vcpu, Event::exception(Vector::DEBUG), None);
+        }
+    }
+    Ok(Flow::Resume)
+}
+
+/// Handles an intercepted `MOV DR0..=DR7` exit from an L2 guest while L0
+/// kprobes are armed, reflecting to L1 when L1 requested the intercept.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors perform's nested exit context without introducing a single-use wrapper struct"
+)]
+fn kprobe_dr(
+    nested: &mut Nested,
+    slot: AuxiliarySlot,
+    vcpu: &mut Vcpu,
+    partition: &Partition,
+    running: Option<NestedTables>,
+    (register, write): (u8, bool),
+    kprobe: &mut ::kprobe::Cpu,
+    raised: &mut Raised,
+) -> Result<Flow, NestedError> {
+    let code = vcpu.control().exit_code;
+    if nested.reflects(slot, code) {
+        let exit = ExitInfo::reported(vcpu.control());
+        nested.reflect(vcpu, partition, slot, exit)?;
+        return Ok(Flow::Resume);
+    }
+    Ok(completed(
+        vcpu,
+        partition,
+        running,
+        raised,
+        |vcpu, raised, completed| {
+            kprobe::dr_exit(
+                vcpu, partition, running, register, write, kprobe, raised, completed,
+            )
+        },
+    ))
+}
+
+/// Answers a `CPUID` of the guest's guest the guest did not ask to be told of,
+/// as the guest's own is answered.
+fn identify(
+    nested: &Nested,
+    vcpu: &mut Vcpu,
+    guest: &mut Guest<'_>,
+    running: Option<NestedTables>,
+    raised: &mut Raised,
+) -> Flow {
+    completed(
+        vcpu,
+        guest.partition,
+        running,
+        raised,
+        |vcpu, raised, completed| {
+            cpuid::exit(vcpu, guest.fixed, Some(nested.view()), raised, completed)
+        },
+    )
 }
 
 /// Arms the monitor of the guest's processor for a `MONITOR` of its guest's

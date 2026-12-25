@@ -136,16 +136,16 @@ pub fn adopt(partition: &'static Partition) -> Result<(), EthernetError> {
             .iter()
             .filter(|function| function.class().is_ethernet())
         {
-            let region = match function.vendor() {
-                INTEL => intel::take(space, function, &seed),
+            let regions = match function.vendor() {
+                INTEL => intel::take(space, function, &seed).map(|region| alloc::vec![region]),
                 REALTEK => realtek::take(space, function, &seed),
                 // Another maker's controller, or a clone answering to the
                 // Realtek layout under another vendor's identifier: not one
                 // this driver has taken responsibility for.
                 _ => continue,
             };
-            let region = match region {
-                Ok(region) => region,
+            let regions = match regions {
+                Ok(regions) => regions,
                 Err(error) => {
                     warn!("ethernet: {} was left alone: {error}", function.address());
                     continue;
@@ -155,7 +155,7 @@ pub fn adopt(partition: &'static Partition) -> Result<(), EthernetError> {
             // cannot be registered costs itself and nothing else — and so
             // that the changes the successful ones owe stay in hand to be
             // paid even then.
-            match partition.interpose(space, [region]) {
+            match partition.interpose(space, regions) {
                 Ok(change) => {
                     owed = owed.and(change);
                     taken += 1;
@@ -197,19 +197,19 @@ pub enum EthernetError {
     /// not paid.
     #[error(transparent)]
     Partition(#[from] PartitionError),
-    /// The first base address register decodes nothing, or is not
+    /// The register base address register decodes nothing, or is not
     /// implemented at all.
-    #[error("bar0 decodes nothing")]
+    #[error("register bar decodes nothing")]
     Unaddressed,
-    /// The register decodes less than the page the identity sits on.
-    #[error("bar0 is {bytes:#x} bytes, too small for the page the identity sits on")]
+    /// The register decodes less than the page or file the identity sits on.
+    #[error("register bar is {bytes:#x} bytes, too small for the identity")]
     TooSmall {
         /// How many bytes the register decodes.
         bytes: u64,
     },
     /// The register decodes from an address the tables cannot trap a page
     /// at.
-    #[error("bar0 starts at {base:#x}, which is not a page boundary")]
+    #[error("register bar starts at {base:#x}, which cannot be trapped cleanly")]
     Misaligned {
         /// Where the register decodes from.
         base: u64,

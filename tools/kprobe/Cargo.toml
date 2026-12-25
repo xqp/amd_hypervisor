@@ -1,0 +1,20 @@
+[package]
+name = "kprobe-tool"
+description = "Installs, clears, and inspects hardware-breakpoint kernel-function intercepts in the pulzar hypervisor underneath"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "kprobe"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+# The interface this tool exists to call: the ABI both sides agree on, and the
+# instruction that carries it.
+hypercall = { workspace = true }
+
+[lints]
+workspace = true

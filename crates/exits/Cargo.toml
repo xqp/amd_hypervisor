@@ -30,6 +30,7 @@ emulate = { workspace = true }
 # and the layout of what it is answered with.
 hypercall = { workspace = true }
 idle = { workspace = true }
+kprobe = { workspace = true }
 log = { workspace = true }
 # Reaching the buffer a hypercall names, which is a linear address of the
 # calling guest and has to be walked as one.
@@ -73,6 +74,8 @@ vtpm = { workspace = true, optional = true }
 # are made of. Only in the image that takes the host controllers over.
 usb = { workspace = true, optional = true }
 xhci = { workspace = true, optional = true }
+# Guest-invisible live overlay HUD over QEMU Bochs VGA and AMD DCN.
+overlay = { workspace = true, optional = true }
 # The functions the controllers taken over are, as the list names them.
 pci = { workspace = true, optional = true }
 x86_64 = { workspace = true }
@@ -96,6 +99,7 @@ no-crash = [
     "hypercall/no-crash",
     "idle/no-crash",
     "inject/no-crash",
+    "kprobe/no-crash",
     "memory/no-crash",
     "nested/no-crash",
     "npt/no-crash",
@@ -115,6 +119,9 @@ vtpm = ["dep:vtpm"]
 
 # Lets the hypercalls list the USB mice and inject into them.
 xhci = ["dep:xhci", "dep:usb", "dep:pci"]
+
+# Enables the live hypervisor overlay tick and Bochs VBE port tracking.
+overlay = ["dep:overlay"]
 
 [lints]
 workspace = true

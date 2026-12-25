@@ -48,6 +48,51 @@ pub fn address_space_operand<P: GuestPhysical>(
     register_operand(vcpu, &guest, Register::CR3, true)
 }
 
+/// The encoded general-purpose register for a read or write of debug register
+/// `dr` (`0..=7`) at the guest's RIP.
+///
+/// Returns `None` if the bytes now describe a different instruction, debug
+/// register, or direction.
+///
+/// # Errors
+///
+/// As [`task_priority_operand`].
+pub fn debug_register_operand<P: GuestPhysical>(
+    vcpu: &Vcpu,
+    guest: Linear<'_, P>,
+    dr: u8,
+    write: bool,
+) -> Result<Option<u8>, EmulateError> {
+    let Some(target) = debug_register(dr) else {
+        return Ok(None);
+    };
+    let instruction = mmio::decode::instruction(vcpu, &guest)?;
+    let register = match (write, instruction.code()) {
+        (false, Code::Mov_r32_dr | Code::Mov_r64_dr) if instruction.op1_register() == target => {
+            instruction.op0_register()
+        }
+        (true, Code::Mov_dr_r32 | Code::Mov_dr_r64) if instruction.op0_register() == target => {
+            instruction.op1_register()
+        }
+        _ => return Ok(None),
+    };
+    gpr::number(register).map(Some)
+}
+
+const fn debug_register(dr: u8) -> Option<Register> {
+    match dr {
+        0 => Some(Register::DR0),
+        1 => Some(Register::DR1),
+        2 => Some(Register::DR2),
+        3 => Some(Register::DR3),
+        4 => Some(Register::DR4),
+        5 => Some(Register::DR5),
+        6 => Some(Register::DR6),
+        7 => Some(Register::DR7),
+        _ => None,
+    }
+}
+
 /// The same, against any processor and guest memory.
 fn operand(cpu: &impl Cpu, guest: &impl Guest, write: bool) -> Result<Option<u8>, EmulateError> {
     register_operand(cpu, guest, Register::CR8, write)

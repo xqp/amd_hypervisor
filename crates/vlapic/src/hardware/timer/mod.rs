@@ -14,11 +14,12 @@
 //! # Unless the host has an appointment of its own
 //!
 //! The one exception is a deadline the host sets with
-//! [`crate::set_host_deadline`]. For as long as it has one, the real timer is
-//! the host's and the guest's timer is counted in software, answering every
+//! [`crate::set_host_deadline`]. For as long as it has one, and for good once
+//! it bounds the guest's runs with [`crate::preempt`], the real timer is the
+//! host's and the guest's timer is counted in software, answering every
 //! read and write exactly as the real one would — see `host` and `software`.
 //! Everything here reaches the guest's timer through `host::keeping`, which is
-//! the real timer whenever the host has no deadline, and is asked of with one
+//! the real timer whenever the host does not hold it, and is asked of with one
 //! flag.
 //!
 //! Every function here is about the timer of the processor that calls it: each
@@ -105,7 +106,9 @@ pub(crate) use record::{deadline_input, writing, written};
 pub use crate::hardware::timer::{
     appointments::HostSource,
     deadline::adjust_deadline,
-    host::{check_timer, host_deadline_due, retry_external, set_host_deadline},
+    host::{
+        check_timer, host_deadline_due, preempt, preempt_off, retry_external, set_host_deadline,
+    },
 };
 pub(crate) use crate::hardware::timer::{
     deadline::{arm_deadline, physical_deadline},

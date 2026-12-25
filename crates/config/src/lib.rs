@@ -25,9 +25,20 @@
 //! each one selected by a cargo feature of this crate so that a build chooses
 //! it without a source edit, and the code that does not apply is folded away
 //! wherever it is tested.
+//!
+//! # What a boot can choose
+//!
+//! Some of what the image contains it can also do without, and whoever starts
+//! the machine may say so in the loader's menu. [`choose`] takes that answer in
+//! once, before anything has asked, and [`avic`], [`pmu`], [`nested`], [`vtpm`]
+//! and [`xhci`] give it: each is its constant and the choice, so an image built
+//! without a part still has the code for it folded away.
 
 #![no_std]
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use handoff::Switches;
 use spoof::Seed;
 
 /// The seed a machine's identify responses are spoofed with.
@@ -40,18 +51,173 @@ use spoof::Seed;
 #[must_use]
 pub fn serial_seed() -> Seed {
     Seed::new([
-        0x4d, 0x17, 0xc2, 0x83, 0x13, 0xf0, 0x9a, 0x5d, 0x0b, 0x76, 0xe1, 0x38, 0xa9, 0x54, 0x2c,
+        0x4d, 0x17, 0xc9, 0x83, 0x19, 0xf0, 0x9a, 0x00, 0x0b, 0x76, 0xe1, 0x38, 0xa9, 0x54, 0x2c,
         0xdf,
     ])
+}
+
+/// The switches this image offers: every one whose part it was built with.
+pub const OFFERED: Switches = {
+    let mut offered = Switches::empty();
+    if AVIC {
+        offered = offered.union(Switches::AVIC);
+    }
+    if PMU {
+        offered = offered.union(Switches::PMU);
+    }
+    if NESTED {
+        offered = offered.union(Switches::NESTED);
+    }
+    if VTPM {
+        offered = offered.union(Switches::VTPM);
+    }
+    if XHCI {
+        offered = offered.union(Switches::XHCI);
+    }
+    offered
+};
+
+/// The switches this boot goes with. All of them until [`choose`] is told
+/// otherwise, which is what the image was built as.
+static CHOSEN: AtomicU32 = AtomicU32::new(Switches::all().bits());
+
+/// Takes in the switches this boot goes with.
+///
+/// Before anything asks for one, and before any other processor is started:
+/// what depends on a switch is set up by its answer and never again.
+pub fn choose(switches: Switches) {
+    CHOSEN.store(switches.bits(), Ordering::Relaxed);
+}
+
+/// Whether this boot goes with `switch`.
+///
+/// Relaxed, because the one store is made before there is another processor to
+/// read it: this is a plain load, which the exit path can afford.
+#[inline]
+fn chosen(switch: Switches) -> bool {
+    CHOSEN.load(Ordering::Relaxed) & switch.bits() != 0
+}
+
+/// Whether the machine's hardware may deliver the guest's interrupts itself in
+/// this boot.
+#[inline]
+#[must_use]
+pub fn avic() -> bool {
+    AVIC && chosen(Switches::AVIC)
+}
+
+/// Whether the guest's performance counters are kept for it in this boot.
+#[inline]
+#[must_use]
+pub fn pmu() -> bool {
+    PMU && chosen(Switches::PMU)
+}
+
+/// Whether the guest may run guests of its own in this boot.
+#[inline]
+#[must_use]
+pub fn nested() -> bool {
+    NESTED && chosen(Switches::NESTED)
+}
+
+/// Whether the guest is given the hypervisor's own TPM in this boot.
+#[inline]
+#[must_use]
+pub fn vtpm() -> bool {
+    VTPM && chosen(Switches::VTPM)
+}
+
+/// Whether the machine's xHCI host controllers are taken over in this boot.
+#[inline]
+#[must_use]
+pub fn xhci() -> bool {
+    XHCI && chosen(Switches::XHCI)
 }
 
 /// Whether the guest may use the virtualization extension itself, running
 /// guests of its own under this hypervisor.
 ///
-/// Off unless the image is built with the `nested` feature. Off, the guest is
-/// shown a machine whose firmware disabled the extension, exactly as without
-/// this constant.
-pub const NESTED: bool = cfg!(feature = "nested");
+/// On whenever `nested-base`, any granular `nested-*` feature, or `nested` is
+/// enabled. Off, the guest is shown a machine whose firmware disabled the
+/// extension, exactly as without this constant.
+pub const NESTED: bool = cfg!(feature = "nested-base");
+
+/// Whether the guest's guests may use nested paging, backed by composed nested
+/// page tables.
+pub const NESTED_NPT: bool = cfg!(feature = "nested-npt");
+
+/// Whether the guest is told of the guest-mode execute trap on composed nested
+/// page tables. Requires [`NESTED_NPT`].
+pub const NESTED_GMET: bool = cfg!(feature = "nested-gmet");
+
+/// Whether the guest is told of supervisor shadow-stack checks on composed
+/// nested page tables. Requires [`NESTED_NPT`].
+pub const NESTED_SSS: bool = cfg!(feature = "nested-sss");
+
+/// Whether the guest is told of next-RIP save for its guests.
+pub const NESTED_NEXT_RIP: bool = cfg!(feature = "nested-next-rip");
+
+/// Whether the guest is told of last-branch-record virtualization for its
+/// guests.
+pub const NESTED_LBR: bool = cfg!(feature = "nested-lbr");
+
+/// Whether the guest is told of VMCB clean bits for its guests.
+pub const NESTED_VMCB_CLEAN: bool = cfg!(feature = "nested-vmcb-clean");
+
+/// Whether the guest is told of per-ASID TLB flushes for its guests.
+pub const NESTED_FLUSH_BY_ASID: bool = cfg!(feature = "nested-flush-by-asid");
+
+/// Whether the guest is told of decode assists for its guests.
+pub const NESTED_DECODE_ASSISTS: bool = cfg!(feature = "nested-decode-assists");
+
+/// Whether the guest is told of the PAUSE intercept filter for its guests.
+pub const NESTED_PAUSE_FILTER: bool = cfg!(feature = "nested-pause-filter");
+
+/// Whether the guest is told of the PAUSE intercept filter threshold for its
+/// guests. Requires [`NESTED_PAUSE_FILTER`].
+pub const NESTED_PAUSE_FILTER_THRESHOLD: bool = cfg!(feature = "nested-pause-filter-threshold");
+
+/// Whether the guest is told of virtual GIF for its guests.
+pub const NESTED_VGIF: bool = cfg!(feature = "nested-vgif");
+
+/// Whether the guest is told of virtual NMI for its guests.
+pub const NESTED_VNMI: bool = cfg!(feature = "nested-vnmi");
+
+const _: () = {
+    assert!(!NESTED_NPT || NESTED, "nested-npt requires nested-base");
+    assert!(
+        !NESTED_GMET || NESTED_NPT,
+        "nested-gmet requires nested-npt"
+    );
+    assert!(!NESTED_SSS || NESTED_NPT, "nested-sss requires nested-npt");
+    assert!(
+        !NESTED_NEXT_RIP || NESTED,
+        "nested-next-rip requires nested-base"
+    );
+    assert!(!NESTED_LBR || NESTED, "nested-lbr requires nested-base");
+    assert!(
+        !NESTED_VMCB_CLEAN || NESTED,
+        "nested-vmcb-clean requires nested-base"
+    );
+    assert!(
+        !NESTED_FLUSH_BY_ASID || NESTED,
+        "nested-flush-by-asid requires nested-base"
+    );
+    assert!(
+        !NESTED_DECODE_ASSISTS || NESTED,
+        "nested-decode-assists requires nested-base"
+    );
+    assert!(
+        !NESTED_PAUSE_FILTER || NESTED,
+        "nested-pause-filter requires nested-base"
+    );
+    assert!(
+        !NESTED_PAUSE_FILTER_THRESHOLD || NESTED_PAUSE_FILTER,
+        "nested-pause-filter-threshold requires nested-pause-filter"
+    );
+    assert!(!NESTED_VGIF || NESTED, "nested-vgif requires nested-base");
+    assert!(!NESTED_VNMI || NESTED, "nested-vnmi requires nested-base");
+};
 
 /// Whether the guest is given a TPM 2.0 of this hypervisor's own, taking over
 /// the interface the machine's firmware described.
@@ -66,6 +232,12 @@ pub const VTPM: bool = cfg!(feature = "vtpm");
 /// Off unless the image is built with the `xhci` feature. Off, the controllers
 /// stay exactly as the firmware left them.
 pub const XHCI: bool = cfg!(feature = "xhci");
+
+/// Whether the guest-invisible live hypervisor overlay is compiled into the
+/// image.
+///
+/// Off unless the image is built with the `overlay` feature.
+pub const OVERLAY: bool = cfg!(feature = "overlay");
 
 /// Whether the guest's DIMM identities are spoofed through `SMBus` and SMBIOS
 /// memory-device records.

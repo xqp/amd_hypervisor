@@ -6,6 +6,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+bitflags = { workspace = true }
 thiserror = { workspace = true }
 uefi-raw = { workspace = true }
 

@@ -75,12 +75,20 @@ impl Aqa {
 /// read when a controller is taken over.
 pub(crate) const CAP: u64 = 0x00;
 
+/// Where the interrupt mask clear register sits: the low dword paired with
+/// `CC` in a 64-bit write at `0x10`.
+const INTMC: u64 = 0x10;
+
 /// Where the controller's configuration is.
 const CC: u64 = 0x14;
 
 /// Where the NVM subsystem reset is: a register a guest writes to take the
 /// whole subsystem down without ever touching the enable.
 const NSSR: u64 = 0x20;
+
+/// The magic value (`"NVMe"`, `NVMe` 2.0 §3.1.3.7) that triggers an NVM
+/// subsystem reset when written to `NSSR`; any other value has no effect.
+pub(crate) const NSSR_MAGIC: u32 = 0x4e56_4d65;
 
 /// Where the admin queues' attributes are.
 const AQA: u64 = 0x24;
@@ -128,13 +136,20 @@ pub(crate) enum Named {
     Other,
 }
 
+/// Whether `offset` is the base of an 8-byte-aligned pair of 32-bit registers
+/// where at least one half is shadowed (`INTMC` + `CC`, or `NSSR` + `AQA`).
+#[must_use]
+pub(crate) const fn is_dword_pair(offset: u64) -> bool {
+    matches!(offset, INTMC | NSSR)
+}
+
 /// Names the register a write at `offset` from the start of the file lands
 /// in.
 ///
-/// The emulator admits only naturally aligned scalar writes, and every
-/// register here is at least four-byte aligned and either four or eight
-/// bytes wide, so an admitted write never straddles two registers: naming
-/// the one it starts in names the whole of it.
+/// A quadword write across an 8-byte-aligned pair of 32-bit registers
+/// ([`is_dword_pair`]) is split into its two dword halves before calling this,
+/// so every remaining naturally aligned scalar write stays inside one
+/// register.
 #[must_use]
 pub(crate) fn named(offset: u64) -> Named {
     if offset == CC {
@@ -194,5 +209,9 @@ mod tests {
         assert_eq!(named(0x1c), Named::Other);
         assert_eq!(named(0x38), Named::Other);
         assert_eq!(named(0x1000), Named::Other);
+        assert!(super::is_dword_pair(0x10));
+        assert!(super::is_dword_pair(0x20));
+        assert!(!super::is_dword_pair(0x28));
+        assert!(!super::is_dword_pair(0x30));
     }
 }

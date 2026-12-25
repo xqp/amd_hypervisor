@@ -168,7 +168,7 @@ impl Virtualization {
         if mtrr::claims(msr) {
             return ranges(vcpu, mtrrs, msr, deliver, completed);
         }
-        if pmu::ENABLED && pmu::claims(msr) {
+        if pmu::enabled() && pmu::claims(msr) {
             return performance(vcpu, msr, deliver, completed);
         }
         if msr == AVIC_DOORBELL {

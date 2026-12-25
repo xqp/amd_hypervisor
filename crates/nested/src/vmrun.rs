@@ -317,6 +317,7 @@ impl Nested {
                 .intersection(SvmFeatures::PAUSE_FILTER | SvmFeatures::PAUSE_FILTER_THRESHOLD),
             clear_rap: self.clear_rap,
             address_spaces: self.address_spaces,
+            kprobe: self.kprobe.active,
             virtualized,
             branch_records: vcpu
                 .primary_control()

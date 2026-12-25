@@ -68,9 +68,12 @@ pub(crate) const fn wait(_: &Vcpu) -> bool {
 ///
 /// Not fatal to the guest, which keeps the machine's TPM where this fails:
 /// a guest that boots measured by the machine's TPM beats one that does not
-/// boot.
+/// boot. Nothing in a boot that chose to go without the TPM.
 #[cfg(feature = "vtpm")]
 pub(crate) fn take_over(vcpu: &Vcpu, partition: &'static Partition) {
+    if !config::vtpm() {
+        return;
+    }
     if let Err(error) = vtpm::take_over(partition, vcpu) {
         warn!("exits: the machine keeps its own TPM: {error}");
     }

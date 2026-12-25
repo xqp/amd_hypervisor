@@ -22,8 +22,21 @@ const IDENTIFY: u8 = 0x06;
 /// The identify value asking for the controller itself (CNS 0x01).
 const CONTROLLER: u8 = 0x01;
 
-/// The identify value asking for one namespace (CNS 0x00).
+/// The identify value asking for one active namespace (CNS 0x00).
 const NAMESPACE: u8 = 0x00;
+
+/// The identify value asking for one namespace's identification descriptor
+/// list (CNS 0x03).
+const NAMESPACE_DESCRIPTORS: u8 = 0x03;
+
+/// The identify value asking for one allocated namespace (CNS 0x11), whose
+/// response carries the same structure as CNS 0x00.
+const ALLOCATED_NAMESPACE: u8 = 0x11;
+
+/// The PRP-or-SGL bits in a submission's second byte (CDW0 bits 15:14). Zero
+/// means PRPs; any other value names scatter-gather lists, which this driver
+/// does not walk.
+const PSDT: u8 = 0xc0;
 
 /// Where a submission's command identifier is, in its second and third
 /// bytes: the first is the opcode and the byte between holds flags.
@@ -73,10 +86,14 @@ pub(crate) enum Admin {
 /// What an identify command asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Identified {
-    /// The controller itself: its serial number names the drive.
+    /// The controller itself: its serial number, FRU GUID, and subsystem NQN
+    /// name the drive.
     Controller,
     /// One namespace: its identifiers name the volume on the drive.
     Namespace,
+    /// A namespace's identification descriptor list (CNS 0x03): carries the
+    /// EUI-64, NGUID, and any namespace UUID.
+    NamespaceDescriptors,
 }
 
 /// An identify command this driver means to answer for.
@@ -109,15 +126,16 @@ pub(crate) struct Completion {
 /// Decodes one admin submission queue entry.
 #[must_use]
 pub(crate) fn admin(entry: &[u8; 64]) -> Admin {
-    if entry[0] != IDENTIFY {
+    if entry[0] != IDENTIFY || entry[1] & PSDT != 0 {
         return Admin::Through;
     }
     let what = match entry[COMMAND_WORDS] {
         CONTROLLER => Identified::Controller,
-        NAMESPACE => Identified::Namespace,
+        NAMESPACE | ALLOCATED_NAMESPACE => Identified::Namespace,
+        NAMESPACE_DESCRIPTORS => Identified::NamespaceDescriptors,
         // The other things an identify can ask for — namespace lists,
-        // descriptors, secondary controllers — carry nothing this driver
-        // replaces, and pass through like any other command.
+        // secondary controllers, power-state descriptors — carry nothing this
+        // driver replaces, and pass through like any other command.
         _ => return Admin::Through,
     };
     // A physical region pointer the guest built out of an address the
@@ -205,6 +223,35 @@ mod tests {
             panic!("an identify was decoded as something else");
         };
         assert_eq!(identify.what, Identified::Namespace);
+    }
+
+    #[test]
+    fn an_identify_of_an_allocated_namespace_is_held() {
+        let mut entry = controller_identify();
+        entry[40] = 0x11;
+        let Admin::Identify(identify) = admin(&entry) else {
+            panic!("an identify was decoded as something else");
+        };
+        assert_eq!(identify.what, Identified::Namespace);
+    }
+
+    #[test]
+    fn an_identify_of_namespace_descriptors_is_held() {
+        let mut entry = controller_identify();
+        entry[40] = 0x03;
+        let Admin::Identify(identify) = admin(&entry) else {
+            panic!("an identify was decoded as something else");
+        };
+        assert_eq!(identify.what, Identified::NamespaceDescriptors);
+    }
+
+    #[test]
+    fn an_sgl_identify_passes_through() {
+        for psdt in [0x40, 0x80, 0xc0] {
+            let mut entry = controller_identify();
+            entry[1] = psdt;
+            assert!(matches!(admin(&entry), Admin::Through));
+        }
     }
 
     #[test]

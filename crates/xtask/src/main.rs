@@ -35,6 +35,12 @@ enum Cli {
         /// memory are unaffected and still readable from a debugger.
         #[arg(long)]
         silent: bool,
+        /// Build the loader to boot the Windows boot manager.
+        #[arg(long)]
+        windows: bool,
+        /// Build pulzar with its guest-invisible live overlay HUD.
+        #[arg(long)]
+        overlay: bool,
     },
     /// Provision a guest OS disk image (a one-time setup step per machine).
     #[command(subcommand)]
@@ -47,12 +53,22 @@ enum Cli {
         /// Build with the release profile.
         #[arg(long)]
         release: bool,
+        /// Allow ten seconds to press Esc for the firmware boot menu.
+        #[arg(long)]
+        boot_menu: bool,
         /// Expose QEMU's guest GDB stub on 127.0.0.1:1234.
         #[arg(long)]
         gdb: bool,
         /// Compile every log record out of both images, as `build --silent`.
         #[arg(long)]
         silent: bool,
+        /// Build pulzar with its virtual TPM and provide a firmware TPM in
+        /// QEMU.
+        #[arg(long, conflicts_with = "no_hypervisor")]
+        vtpm: bool,
+        /// Build pulzar with its guest-invisible live overlay HUD.
+        #[arg(long, conflicts_with = "no_hypervisor")]
+        overlay: bool,
         /// Give the guest no debug console and no serial port at all.
         ///
         /// What a machine with no serial header presents, which is the machine
@@ -135,15 +151,33 @@ impl Guest {
 
 fn main() -> Result<()> {
     match Cli::parse() {
-        Cli::Build { release, silent } => esp::stage(release, silent).map(|_| ()),
+        Cli::Build {
+            release,
+            silent,
+            windows,
+            overlay,
+        } => {
+            let os = if windows { Guest::Windows } else { Guest::None };
+            esp::stage(esp::Options {
+                os,
+                profile: esp::Profile::from_release(release),
+                silent,
+                vtpm: false,
+                overlay,
+            })
+            .map(|_| ())
+        }
         Cli::Disk(DiskCommand::Linux { force }) => disk::linux(force),
         Cli::Disk(DiskCommand::Cachyos { force }) => disk::cachyos(force),
         Cli::Disk(DiskCommand::Windows { iso, force }) => disk::windows(&iso, force),
         Cli::Run {
             os,
             release,
+            boot_menu,
             gdb,
             silent,
+            vtpm,
+            overlay,
             no_console,
             serial_log,
             no_hypervisor,
@@ -159,9 +193,14 @@ fn main() -> Result<()> {
             let layering = if no_hypervisor {
                 vm::Layering::Bare
             } else {
-                vm::Layering::Hypervisor
+                vm::Layering::Hypervisor { vtpm, overlay }
             };
-            vm::run(os, release, gdb, silent, console, layering)
+            let boot = if boot_menu {
+                vm::Boot::Menu
+            } else {
+                vm::Boot::Default
+            };
+            vm::run(os, release, boot, gdb, silent, console, layering)
         }
     }
 }

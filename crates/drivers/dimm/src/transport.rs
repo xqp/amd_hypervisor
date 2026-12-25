@@ -11,7 +11,10 @@ use bitfield_struct::bitfield;
 use thiserror::Error;
 
 use crate::{
-    proxy::{BLOCK_BYTES, Completion, Protocol, STATUS_DEVICE_ERROR, Transaction},
+    proxy::{
+        BLOCK_BYTES, Completion, Protocol, STATUS_BUS_ERROR, STATUS_BUSY, STATUS_DEVICE_ERROR,
+        STATUS_FAILED, Transaction,
+    },
     spd::{Generation, Overlay, Serial, Spd},
 };
 
@@ -592,7 +595,7 @@ fn query_page(bus: &mut impl Bus) -> Option<u8> {
     let result = bus.execute(&request(PAGE_ZERO_ADDRESS, Protocol::Byte, true, 0));
     if result.succeeded() {
         Some(0)
-    } else if result.status == STATUS_DEVICE_ERROR {
+    } else if result.status & PAGE_QUERY_ERROR_MASK == STATUS_DEVICE_ERROR {
         Some(1)
     } else {
         None
@@ -628,6 +631,11 @@ const HEADER: usize = 0;
 const DDR3_SERIAL: core::ops::Range<usize> = 122..126;
 const READBACK_ATTEMPTS: usize = 64;
 const INTERRUPT_ENABLE: u8 = 1;
+/// Status bits checked when distinguishing a clean device NACK (page 1) from
+/// bus, host, or busy failures; ignores unrelated bits such as `INUSE`
+/// (`0x40`).
+const PAGE_QUERY_ERROR_MASK: u8 =
+    STATUS_BUSY | STATUS_DEVICE_ERROR | STATUS_BUS_ERROR | STATUS_FAILED;
 
 #[cfg(test)]
 mod tests;

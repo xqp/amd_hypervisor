@@ -515,7 +515,7 @@ impl Stride {
             } => Place::Device {
                 tag,
                 offset: offset.checked_add_signed(by)?,
-                gpa: PhysAddr::new(gpa.as_u64().checked_add_signed(by)?),
+                gpa: PhysAddr::try_new(gpa.as_u64().checked_add_signed(by)?).ok()?,
                 linear,
             },
             // Ruled out above: these are exactly the places with no address.

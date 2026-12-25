@@ -32,8 +32,9 @@
 //! The trip into x2APIC is one-way and is made by each processor for itself,
 //! while the machine runs. A [`LocalApic`] therefore carries no interface: it
 //! is proof that this processor's controller is up and that the machine's
-//! controllers have been installed, and every operation on it asks
-//! `IA32_APIC_BASE` which interface this processor presents *now*. Remembering
+//! controllers have been installed, and every operation on it asks which
+//! interface this processor presents *now* — of `IA32_APIC_BASE`, from the
+//! moment any processor may have left the register page behind. Remembering
 //! the answer is what a handle taken before a guest promoted its own processor
 //! would be doing, and what it would be reaching is a page the architecture has
 //! since made unavailable.
@@ -426,7 +427,7 @@ fn register_page(madt: &Madt) -> Result<PhysAddr, ApicError> {
 /// inside it is only made where both hold.
 ///
 /// What it does not carry is how the controller is reached. That is worked out
-/// from `IA32_APIC_BASE` at each operation, because it is a per-processor fact
+/// at each operation, because it is a per-processor fact
 /// that changes while the machine runs — a guest may take its own processor
 /// into x2APIC and leave the others where they were, and a handle that
 /// remembered the old answer would go on addressing a page the architecture has

@@ -53,6 +53,7 @@
 mod apic;
 mod dump;
 mod issue;
+mod kprobe;
 mod machine;
 mod memory;
 mod nested;
@@ -75,9 +76,11 @@ pub use crate::{
     },
     dump::{Dump, DumpHeader, UNKNOWN},
     issue::{
-        Answer, apic_dump, issue, machine_dump, nested_dump, ntos_dump, ntos_initialize,
-        ntos_track, ntos_untrack, stop, vtpm_dump, xhci_dump, xhci_enumerate, xhci_inject,
+        Answer, apic_dump, issue, kprobe_clear, kprobe_dump, kprobe_install, machine_dump,
+        nested_dump, ntos_dump, ntos_initialize, ntos_track, ntos_untrack, stop, vtpm_dump,
+        xhci_dump, xhci_enumerate, xhci_inject,
     },
+    kprobe::{KPROBE_SLOTS, KprobeDump, KprobeInstall, KprobeKind, KprobePresent, KprobeSlot},
     machine::{
         ClockSource, Exits, Hypercalls, MACHINE_CODES, MachineDump, MachinePresent, Memory,
         NestedExits, SPARSE_CODES, SparseCount, Time, TimeFlags,
@@ -125,7 +128,7 @@ pub const SELECTOR: u32 = u32::from_be_bytes(*b"PULZ");
 /// one: the tool and the hypervisor are built together but need not be *run*
 /// together, and a mismatched pair must be refused at the call rather than
 /// misread afterwards.
-pub const VERSION: u16 = 14;
+pub const VERSION: u16 = 15;
 
 /// How the command word is divided.
 const CODE_BITS: u32 = u16::BITS;
@@ -268,6 +271,19 @@ impl Command {
     #[cfg(not(feature = "no-crash"))]
     pub const HANG: Self = Self(18);
 
+    /// Installs or updates a hardware-breakpoint kernel-function intercept from
+    /// [`KprobeInstall`], writing the resulting [`KprobeDump`] into the
+    /// caller's buffer.
+    pub const KPROBE_INSTALL: Self = Self(19);
+
+    /// Removes every installed kernel-function intercept and writes the cleared
+    /// [`KprobeDump`] into the caller's buffer.
+    pub const KPROBE_CLEAR: Self = Self(20);
+
+    /// Snapshots all kernel-function intercept slots and counters into the
+    /// caller's [`KprobeDump`] buffer.
+    pub const KPROBE_DUMP: Self = Self(21);
+
     /// The command a code names, or `None` for one this interface does not
     /// define.
     #[must_use]
@@ -292,6 +308,9 @@ impl Command {
             code if code == Self::STOP.0 => Some(Self::STOP),
             #[cfg(not(feature = "no-crash"))]
             code if code == Self::HANG.0 => Some(Self::HANG),
+            code if code == Self::KPROBE_INSTALL.0 => Some(Self::KPROBE_INSTALL),
+            code if code == Self::KPROBE_CLEAR.0 => Some(Self::KPROBE_CLEAR),
+            code if code == Self::KPROBE_DUMP.0 => Some(Self::KPROBE_DUMP),
             _ => None,
         }
     }
@@ -318,7 +337,10 @@ impl Command {
     /// Whether this command reads an input block.
     #[must_use]
     pub const fn takes_input(self) -> bool {
-        matches!(self, Self::XHCI_INJECT | Self::NTOS_INITIALIZE)
+        matches!(
+            self,
+            Self::XHCI_INJECT | Self::NTOS_INITIALIZE | Self::KPROBE_INSTALL
+        )
     }
 
     /// How many bytes of input block this command needs before it will be
@@ -328,6 +350,7 @@ impl Command {
         match self {
             Self::XHCI_INJECT => InjectBlock::HEADER_BYTES as u64,
             Self::NTOS_INITIALIZE => size_of::<NtosLayout>() as u64,
+            Self::KPROBE_INSTALL => size_of::<KprobeInstall>() as u64,
             _ => 0,
         }
     }
@@ -361,6 +384,9 @@ impl Command {
                 size_of::<NtosTracking>() as u64
             }
             Self::NTOS_DUMP => size_of::<NtosDump>() as u64,
+            Self::KPROBE_INSTALL | Self::KPROBE_CLEAR | Self::KPROBE_DUMP => {
+                size_of::<KprobeDump>() as u64
+            }
             Self::READ_GPA
             | Self::WRITE_GPA
             | Self::READ_GVA
@@ -976,10 +1002,7 @@ mod tests {
 
     #[test]
     fn a_code_this_interface_does_not_have_is_refused() {
-        #[cfg(not(feature = "no-crash"))]
-        let first_unknown = Command::HANG.code() + 1;
-        #[cfg(feature = "no-crash")]
-        let first_unknown = Command::STOP.code() + 1;
+        let first_unknown = Command::KPROBE_DUMP.code() + 1;
         for code in [0, first_unknown, u16::MAX] {
             assert_eq!(
                 decode(word(SELECTOR, VERSION, code), buffer(0x1_0000, u64::MAX)),

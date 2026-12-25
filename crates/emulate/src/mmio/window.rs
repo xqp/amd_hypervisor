@@ -159,10 +159,13 @@ impl Window {
             return false;
         };
         let offset = admitted.offset;
+        // The low bytes are the whole value: it was built at the width it is
+        // stored at, so every byte left out is already zero.
+        let [b0, b1, b2, b3, ..] = value.as_u64().to_le_bytes();
         match admitted.width {
-            Width::Byte => store::<u8>(base, offset, narrow(value)),
-            Width::Word => store::<u16>(base, offset, narrow(value)),
-            Width::Long => store::<u32>(base, offset, narrow(value)),
+            Width::Byte => store::<u8>(base, offset, b0),
+            Width::Word => store::<u16>(base, offset, u16::from_le_bytes([b0, b1])),
+            Width::Long => store::<u32>(base, offset, u32::from_le_bytes([b0, b1, b2, b3])),
             Width::Quad => store::<u64>(base, offset, value.as_u64()),
             // As in `read`, and in the same order: low quadword first, so a
             // device whose registers are a command pair sees them written the way
@@ -263,18 +266,6 @@ impl Admitted {
             got: value.width(),
         })
     }
-}
-
-/// The low bytes of a value, as whatever integer it is being stored as.
-///
-/// Narrowing is the point rather than a hazard: the value was built at the
-/// width it is being stored at, so every bit this drops is already zero.
-fn narrow<T: TryFrom<u64>>(value: &Data) -> T
-where
-    <T as TryFrom<u64>>::Error: core::fmt::Debug,
-{
-    T::try_from(value.as_u64() & value.width().mask())
-        .expect("a value built at this width has nothing above it")
 }
 
 /// Eight bytes of a vector as the quadword they are.

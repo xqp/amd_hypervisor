@@ -103,6 +103,7 @@ mod hypercall;
 mod inner;
 mod instruction;
 mod io;
+mod kprobe;
 mod mice;
 mod msr;
 pub mod mtrr;
@@ -162,16 +163,23 @@ pub struct Exits {
     firmware: Option<Firmware>,
     interrupts: Pending,
     virtualization: Virtualization,
+    /// This processor's `CPUID` answers that never change.
+    fixed: cpuid::Fixed,
     mtrrs: Mtrrs,
     nested: Option<Nested>,
     /// This processor's share of what is known of the guest's address spaces.
     ntos: ntos::Cpu,
+    /// Per-processor hardware-breakpoint kprobe shadow and return state.
+    kprobe: ::kprobe::Cpu,
     /// The monitor the guest's `MONITOR` armed, at whichever level ran it.
     monitor: Monitor,
     /// Whether the last entry left an interrupt from the legacy pin for a
     /// deadline of the host's to retry, which the next one has to renew or
     /// take off.
     retrying: bool,
+    /// Whether the last entry decided for the guest itself left nothing it
+    /// could sleep past, which is what lets its monitored waits run.
+    unawaited: bool,
     left: Left,
     census: Census,
     /// Where this processor records its entries and exits for a crash
@@ -185,11 +193,23 @@ impl RunHandler for Exits {
         let flow = self.enter(vcpu);
         if flow == Flow::Leave {
             self.cancel_variable();
+        } else {
+            // No single guest run may outlast the preemption quantum: a
+            // deadline on the host's timer regains the processor even when the
+            // guest neither halts nor programs a timer of its own, so a
+            // compute- or spin-bound guest cannot hold it until the watchdog.
+            let bounded = vlapic::preempt().is_ok();
+            if vcpu.selected() == BlockId::Primary {
+                sleep::intercept(vcpu, &mut self.monitor, self.unawaited, bounded);
+            }
         }
         #[cfg(not(feature = "no-crash"))]
         self.record_watchdog(vcpu);
         // Last, after both event commitment and the final block selection.
-        if pmu::ENABLED && flow == Flow::Resume {
+        if flow == Flow::Resume {
+            kprobe::apply_hardware(vcpu, &mut self.kprobe);
+        }
+        if pmu::enabled() && flow == Flow::Resume {
             let svme = self
                 .nested
                 .as_ref()
@@ -210,7 +230,7 @@ impl RunHandler for Exits {
     #[inline]
     fn exited(&mut self, vcpu: &mut Vcpu) -> Flow {
         // First, before level dispatch or any exit-specific service work.
-        if pmu::ENABLED {
+        if pmu::enabled() {
             pmu::exited();
         }
         #[cfg(not(feature = "no-crash"))]
@@ -264,11 +284,14 @@ impl Exits {
             firmware: Some(Firmware::new(portal, boot)),
             interrupts: Pending::new(),
             virtualization: Virtualization::new(),
+            fixed: cpuid::Fixed::default(),
             mtrrs: Mtrrs::seed(),
             nested,
             ntos: ntos::Cpu::new(processor::physical_address_bits()),
+            kprobe: ::kprobe::Cpu::new(),
             monitor: Monitor::new(),
             retrying: false,
+            unawaited: false,
             left: Left::Stopped,
             census: Census::new(),
             station: crash::station(),
@@ -296,11 +319,14 @@ impl Exits {
             firmware: None,
             interrupts: Pending::new(),
             virtualization: Virtualization::new(),
+            fixed: cpuid::Fixed::default(),
             mtrrs: Mtrrs::seed(),
             nested,
             ntos: ntos::Cpu::new(processor::physical_address_bits()),
+            kprobe: ::kprobe::Cpu::new(),
             monitor: Monitor::new(),
             retrying: false,
+            unawaited: false,
             left: Left::Stopped,
             census: Census::new(),
             station: crash::station(),
@@ -393,9 +419,11 @@ impl Exits {
             partition: self.partition,
             pending: &mut self.interrupts,
             virtualization: &mut self.virtualization,
+            fixed: &mut self.fixed,
             mtrrs: &mut self.mtrrs,
             census: &self.census,
             ntos: &mut self.ntos,
+            kprobe: &mut self.kprobe,
             monitor: &mut self.monitor,
         };
         let flow = inner::exit(nested, slot, vcpu, guest);
@@ -501,6 +529,8 @@ impl Exits {
     /// What the decoded form is for is the codes that carry a register number
     /// or a vector, and nothing here answers one of those.
     fn exit(&mut self, vcpu: &mut Vcpu) -> Flow {
+        #[cfg(feature = "overlay")]
+        overlay::tick();
         let code = vcpu.primary_control().exit_code;
         // Before anything takes the exit apart, so that the report shows the
         // block exactly as the processor left it: the event whose delivery
@@ -574,6 +604,7 @@ impl Exits {
             | ExitCode::MWAIT_ARMED
             | address_space::WRITE
             | task_priority::WRITE => self.instruction(vcpu, code),
+            code if kprobe::dr_access(code).is_some() => self.instruction(vcpu, code),
             ExitCode::NPF => {
                 // The bootstrap variable's trap is answered ahead of the
                 // ordinary fault path, because a page held out of the guest's
@@ -622,14 +653,9 @@ impl Exits {
                 self.interrupts.intercepted_iret(vcpu);
                 Flow::Resume
             }
-            // Intercepted only while the guest's global interrupt flag is kept
-            // here and clear: the exception goes back to the guest, and the
-            // next entry discards it where only breakpoints raised it.
-            DEBUG_EXCEPTION => {
-                self.interrupts
-                    .raise_exception(vcpu, Event::exception(Vector::DEBUG));
-                Flow::Resume
-            }
+            // Intercepted either while hardware-breakpoint kprobes are armed
+            // or while software-emulated `GIF` is clear.
+            DEBUG_EXCEPTION => self.debug_exception(vcpu),
             _ => {
                 leaving!("exits: unhandled {code:?}");
                 Flow::Leave
@@ -639,6 +665,22 @@ impl Exits {
             // Nothing here could answer the exit, whichever handler decided so.
             self.left = Left::Stopped;
             return flow;
+        }
+        Flow::Resume
+    }
+
+    /// Consumes L0 hardware-breakpoint hits on `#DB` and delivers any
+    /// remaining guest debug exception (which the next entry discards where
+    /// only breakpoints fired while `GIF` is clear).
+    fn debug_exception(&mut self, vcpu: &mut Vcpu) -> Flow {
+        let deliver_guest = if self.kprobe.is_armed() {
+            kprobe::debug_exit(vcpu, self.partition, None, &mut self.kprobe)
+        } else {
+            true
+        };
+        if deliver_guest {
+            self.interrupts
+                .raise_exception(vcpu, Event::exception(Vector::DEBUG));
         }
         Flow::Resume
     }
@@ -672,6 +714,7 @@ impl Exits {
         match code {
             ExitCode::CPUID => cpuid::exit(
                 vcpu,
+                &mut self.fixed,
                 self.nested.as_ref().map(Nested::view),
                 &mut self.interrupts,
                 completed,
@@ -750,6 +793,19 @@ impl Exits {
                 &mut self.interrupts,
                 completed,
             ),
+            code if kprobe::dr_access(code).is_some() => match kprobe::dr_access(code) {
+                Some((register, write)) => kprobe::dr_exit(
+                    vcpu,
+                    self.partition,
+                    None,
+                    register,
+                    write,
+                    &mut self.kprobe,
+                    &mut self.interrupts,
+                    completed,
+                ),
+                None => Flow::Leave,
+            },
             _ => Flow::Leave,
         }
     }
@@ -804,6 +860,9 @@ impl Exits {
         // is running here, so its entry post must not make cleanup wait for
         // this same processor to leave.
         self.partition.after_exit();
+        // No guest runs here now, so the preemption backstop would only wake
+        // the processor for nothing until the next entry sets it again.
+        let _ = vlapic::preempt_off();
         let restored = self
             .firmware
             .as_mut()
@@ -840,6 +899,7 @@ impl Exits {
         // Before the guest's guest is built an entry, which composes its
         // intercepts out of what is said here.
         address_space::arm(vcpu, self.nested.as_mut());
+        kprobe::arm(vcpu, self.nested.as_mut(), &mut self.kprobe);
         if let Some(nested) = self.nested.as_mut()
             && let Some(slot) = nested.inner()
         {
@@ -939,8 +999,9 @@ impl Exits {
                     .map_or(Init::Reset, |nested| nested.guest_init(vcpu)),
             )
         };
+        let nmi_held = self.interrupts.nmi_held(vcpu, self.software_gif());
         if let Some(nested) = &mut self.nested {
-            nested.hold_init(vcpu, init == Some(Init::Hold));
+            nested.hold_event(vcpu, init == Some(Init::Hold) || nmi_held);
         }
         match init {
             Some(Init::Reset) => {
@@ -1000,6 +1061,8 @@ impl Exits {
                 {injected:?}"
             );
         }
+        let owed = self.interrupts.owed() || vcpu.primary_control().event_injection.valid();
+        self.unawaited = sleep::nothing_waits(driver, nomination, injected, owed);
         if let Injected::Interrupt(vector) = injected {
             let _ = vlapic::committed(vector);
         }

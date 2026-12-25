@@ -22,10 +22,14 @@
 
 #![no_std]
 
+mod switches;
+
 use core::ffi::c_void;
 
 use thiserror::Error;
 use uefi_raw::{Handle, table::system::SystemTable};
+
+pub use crate::switches::{OFFER_SECTION, Offer, Switches};
 
 /// Layout the loader and the hypervisor image must agree on.
 ///
@@ -182,6 +186,12 @@ pub struct Handoff {
     /// fields describes a table with identity fields is the one the
     /// hypervisor edits.
     pub smbios_entry: u64,
+
+    /// The [`Switches`] this boot goes with, as their bits.
+    ///
+    /// Only those the image offered mean anything: it goes without whatever it
+    /// was built without, whatever is said here.
+    pub switches: u32,
 }
 
 /// A linear frame buffer's geometry, as firmware's console described it.
@@ -231,7 +241,10 @@ impl Framebuffer {
         self.base != 0
             && self.width > 0
             && self.height > 0
-            && self.pitch >= self.width * Self::BYTES_PER_PIXEL
+            && self
+                .width
+                .checked_mul(Self::BYTES_PER_PIXEL)
+                .is_some_and(|row| self.pitch >= row)
             && matches!(self.format, Self::RGBX | Self::BGRX)
     }
 }
@@ -244,7 +257,7 @@ impl Handoff {
     pub const MAGIC: u64 = u64::from_le_bytes(*b"PULZARH1");
 
     /// Current protocol version.
-    pub const VERSION: u32 = 9;
+    pub const VERSION: u32 = 10;
 
     /// Validates `ptr` and borrows the handoff behind it.
     ///

@@ -149,10 +149,14 @@ impl Map {
             );
         }
         if let Some(backed) = self.backed.find(address) {
+            let page = address & !(chunk::FRAME_SIZE - 1);
+            let offset = page - backed.range.first();
             return verdict(
-                backed.range.first(),
-                backed.range.end(),
-                Kind::Backed { spa: backed.what },
+                page,
+                page + chunk::FRAME_SIZE,
+                Kind::Backed {
+                    spa: PhysAddr::new(backed.what.as_u64() + offset),
+                },
             );
         }
         if let Some(shown) = self.exposures.find(address) {
@@ -364,18 +368,25 @@ impl Map {
     /// address, [`MapError::Overlaps`] if it is already described another
     /// way — a page already backed, and a page of the hypervisor's own memory,
     /// included — or [`MapError::Full`] if there is no room for another.
+    #[cfg(test)]
     pub(crate) fn back(&mut self, page: PhysAddr, frame: PhysAddr) -> Result<(), MapError> {
         let page = Range::new(page, chunk::FRAME_SIZE)?;
-        self.addressable(page)?;
+        self.back_range(page, frame)
+    }
+
+    /// Records a contiguous guest physical `range` backed by contiguous
+    /// hypervisor memory starting at `frame`.
+    pub(crate) fn back_range(&mut self, range: Range, frame: PhysAddr) -> Result<(), MapError> {
+        self.addressable(range)?;
         exclusive(
-            page,
+            range,
             self.regions
-                .clashing(page)
-                .or_else(|| self.sinks.clashing(page))
-                .or_else(|| self.exposures.clashing(page))
-                .or_else(|| self.chunk.overlaps(page).then_some(self.chunk)),
+                .clashing(range)
+                .or_else(|| self.sinks.clashing(range))
+                .or_else(|| self.exposures.clashing(range))
+                .or_else(|| self.chunk.overlaps(range).then_some(self.chunk)),
         )?;
-        self.backed.insert(page, frame)
+        self.backed.insert(range, frame)
     }
 
     /// Records a range of the hypervisor's own memory as one the guest is

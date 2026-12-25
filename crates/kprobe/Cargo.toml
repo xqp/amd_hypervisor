@@ -1,0 +1,19 @@
+[package]
+name = "kprobe"
+description = "Hardware-breakpoint kernel-function intercepting (DR0-DR3) with virtualized debug registers and NVIDIA D3DKMTEscape UUID spoofing"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+config = { workspace = true }
+hypercall = { workspace = true }
+spin = { workspace = true }
+spoof = { workspace = true }
+
+[features]
+# Keeps feature-gated runtime types identical across dependency paths.
+no-crash = ["config/no-crash", "hypercall/no-crash"]
+
+[lints]
+workspace = true

@@ -19,16 +19,28 @@ bench = false
 
 [dependencies]
 clock = { workspace = true }
+# The surface the boot menu is drawn on.
+display = { workspace = true }
 handoff = { workspace = true }
 log = { workspace = true }
+# The boot menu, and the file its choices are kept in.
+menu = { workspace = true }
 paging = { workspace = true }
 serial = { workspace = true }
 snapshot = { workspace = true }
 thiserror = { workspace = true }
 uefi = { workspace = true }
+# The system table as firmware lays it out, for the console's handles.
+uefi-raw = { workspace = true }
 x86_64 = { workspace = true }
 
 [features]
+# Start the Windows boot manager instead of Debian GRUB where the boot menu has
+# not been told otherwise.
+windows-guest = []
+# Start Limine from the CachyOS guest disk, on the same terms.
+cachyos-guest = []
+
 # Strips every log record out of this image, and out of every crate it is built
 # with: `log` is compiled once for the build, so this reaches all of them.
 #

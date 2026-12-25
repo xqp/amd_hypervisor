@@ -99,15 +99,40 @@ impl Advertised {
     /// composed for them.
     #[must_use]
     pub const fn new(host: &Svm, asids: u32, composed: bool) -> Self {
-        let features = host.features.intersection(ADVERTISABLE);
+        Self::with_features(host, asids, composed, ADVERTISABLE)
+    }
+
+    /// The view of a machine whose extension is `host`, restricted to the
+    /// features in `allowed`, with `asids` address space identifiers for the
+    /// guest's guests and composed-table features enabled only where
+    /// `composed` says tables are composed for them.
+    ///
+    /// Architectural feature dependencies are enforced after intersecting with
+    /// the machine's features and `allowed`: `GUEST_MODE_EXECUTE_TRAP` and
+    /// `SUPERVISOR_SHADOW_STACK` are withheld unless `NESTED_PAGING` is both
+    /// allowed and backed by composed tables, and `PAUSE_FILTER_THRESHOLD` is
+    /// withheld unless `PAUSE_FILTER` is also present.
+    #[must_use]
+    pub const fn with_features(
+        host: &Svm,
+        asids: u32,
+        composed: bool,
+        allowed: SvmFeatures,
+    ) -> Self {
+        let mut features = host
+            .features
+            .intersection(ADVERTISABLE)
+            .intersection(allowed);
+        if !composed || !features.contains(SvmFeatures::NESTED_PAGING) {
+            features = features.difference(COMPOSED);
+        }
+        if !features.contains(SvmFeatures::PAUSE_FILTER) {
+            features = features.difference(SvmFeatures::PAUSE_FILTER_THRESHOLD);
+        }
         Self {
             revision: host.revision,
             asids,
-            features: if composed {
-                features
-            } else {
-                features.difference(COMPOSED)
-            },
+            features,
         }
     }
 
@@ -232,6 +257,69 @@ mod tests {
             SvmFeatures::NEXT_RIP,
             "nested paging, its execute trap and its shadow-stack check only where tables are \
              composed for the guest's guests"
+        );
+    }
+
+    #[test]
+    fn allowed_features_enforce_dependencies_between_extensions() {
+        let full = machine(SvmFeatures::all());
+        assert_eq!(
+            Advertised::with_features(&full, 16, true, SvmFeatures::empty()).features(),
+            SvmFeatures::empty()
+        );
+        assert_eq!(
+            Advertised::with_features(
+                &full,
+                16,
+                true,
+                SvmFeatures::GUEST_MODE_EXECUTE_TRAP | SvmFeatures::SUPERVISOR_SHADOW_STACK,
+            )
+            .features(),
+            SvmFeatures::empty(),
+            "GMET and SSS require NESTED_PAGING"
+        );
+        assert_eq!(
+            Advertised::with_features(
+                &full,
+                16,
+                true,
+                SvmFeatures::NESTED_PAGING | SvmFeatures::GUEST_MODE_EXECUTE_TRAP,
+            )
+            .features(),
+            SvmFeatures::NESTED_PAGING | SvmFeatures::GUEST_MODE_EXECUTE_TRAP
+        );
+        assert_eq!(
+            Advertised::with_features(
+                &full,
+                16,
+                false,
+                SvmFeatures::NESTED_PAGING | SvmFeatures::GUEST_MODE_EXECUTE_TRAP,
+            )
+            .features(),
+            SvmFeatures::empty(),
+            "NPT-dependent extensions require composed tables"
+        );
+        assert_eq!(
+            Advertised::with_features(&full, 16, true, SvmFeatures::PAUSE_FILTER_THRESHOLD)
+                .features(),
+            SvmFeatures::empty(),
+            "PAUSE_FILTER_THRESHOLD requires PAUSE_FILTER"
+        );
+        assert_eq!(
+            Advertised::with_features(
+                &full,
+                16,
+                true,
+                SvmFeatures::PAUSE_FILTER | SvmFeatures::PAUSE_FILTER_THRESHOLD,
+            )
+            .features(),
+            SvmFeatures::PAUSE_FILTER | SvmFeatures::PAUSE_FILTER_THRESHOLD
+        );
+        assert_eq!(
+            Advertised::with_features(&full, 16, true, SvmFeatures::AVIC | SvmFeatures::VGIF)
+                .features(),
+            SvmFeatures::VGIF,
+            "non-advertisable features stay withheld even if listed in allowed"
         );
     }
 

@@ -92,7 +92,8 @@ Nothing in them is part of the project; never cite them from the repository.
 | `pci` | PCI Express configuration space |
 | `probe` | MSR access that reports a fault instead of taking one |
 | `serial` | Log backends: debugcon, 16550 UART, UEFI frame buffer |
-| `config` | Compile-time choices of the build, readable everywhere |
+| `config` | The build's compile-time choices, and which parts this boot goes without, readable everywhere |
+| `menu` | The loader's boot menu: its state, drawing and settings file, with nothing of firmware in it |
 
 **Virtualization:**
 
@@ -214,6 +215,14 @@ cargo xtask --help                                      # build | disk | run
 | `vtpm` | Gives the guest a TPM 2.0 of pulzar's own in place of the machine's. Building it compiles C and assembly (see the NASM quirk below). |
 | `xhci` | Takes over the machine's xHCI host controllers so input can be injected into what the guest sees of its USB devices. |
 | `trusted-guest` | Lets the guest's debugging hypercalls address the physical memory of the guest it runs under, and the machine's own with no tables in between — the hypervisor's included. Off, they reach the caller's own memory only. |
+
+### Boot menu
+
+A key pressed while the loader asks for one opens its menu: which guest to
+start, and which of AVIC, the virtual PMU, nested SVM, the virtual TPM and the
+xHCI takeover this boot goes without. Only what `hv-core` was built with is
+offered. The answer is kept in `pulzar.cfg` beside `pulzar.efi`; `cargo xtask`
+clears the staged ESP, and that file with it, on every run.
 
 ### Host quirks (Windows)
 

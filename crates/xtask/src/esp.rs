@@ -9,36 +9,80 @@ use std::{env, fs, path::PathBuf, process::Command};
 
 use anyhow::{Context, Result};
 
-use crate::{paths, proc};
+use crate::{Guest, paths, proc};
 
 /// UEFI crates staged into the ESP: package name, image file produced under
 /// `target/`, and destination path inside the ESP.
 const IMAGES: [(&str, &str, &str); 2] = [
     ("hv-loader", "hv-loader.efi", "EFI/BOOT/BOOTX64.EFI"),
-    ("hv-core", "hv-core.efi", "EFI/Microsoft/Boot/bootmgfw.efi"),
+    ("hv-core", "hv-core.efi", "pulzar.efi"),
 ];
+
+/// Cargo build profile.
+#[derive(Clone, Copy)]
+pub enum Profile {
+    /// Debug profile (`target/.../debug`).
+    Debug,
+    /// Release profile (`target/.../release`).
+    Release,
+}
+
+impl Profile {
+    /// Selects [`Profile::Release`] when `release` is set, otherwise
+    /// [`Profile::Debug`].
+    pub const fn from_release(release: bool) -> Self {
+        if release { Self::Release } else { Self::Debug }
+    }
+}
+
+/// Build options for staging the UEFI boot media.
+#[derive(Clone, Copy)]
+pub struct Options {
+    /// Guest OS target for `hv-loader`.
+    pub os: Guest,
+    /// Cargo build profile.
+    pub profile: Profile,
+    /// Compile every log record out of both images.
+    pub silent: bool,
+    /// Build `hv-core` with its virtual TPM.
+    pub vtpm: bool,
+    /// Build `hv-core` with its guest-invisible live overlay HUD.
+    pub overlay: bool,
+}
 
 /// Compiles the UEFI crates and repopulates `dist/esp/` from scratch,
 /// returning its path.
 ///
-/// `silent` builds both images with their `quiet` feature, which takes `log`'s
-/// static maximum level to `Off` and so compiles every record out of the whole
-/// image. It is asked of both packages rather than one, even though `log` is
-/// compiled once for the build and either would do it: a flag whose effect
-/// depends on feature unification is one that stops working the moment the
-/// dependency graph changes.
-pub fn stage(release: bool, silent: bool) -> Result<PathBuf> {
-    let root = paths::workspace_root();
+/// `options.silent` builds both images with their `quiet` feature, which takes
+/// `log`'s static maximum level to `Off` and so compiles every record out of
+/// the whole image. It is asked of both packages rather than one, even though
+/// `log` is compiled once for the build and either would do it: a flag whose
+/// effect depends on feature unification is one that stops working the moment
+/// the dependency graph changes.
+pub fn stage(options: Options) -> Result<PathBuf> {
+    let root = paths::workspace_root()?;
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut build = Command::new(cargo);
     build.current_dir(&root).arg("build");
     for (package, _, _) in IMAGES {
         build.args(["--package", package]);
     }
-    if release {
+    if matches!(options.profile, Profile::Release) {
         build.arg("--release");
     }
-    if silent {
+    build.args(["--features", "hv-core/nested,hv-loader/nested"]);
+    if options.os == Guest::Windows {
+        build.args(["--features", "hv-loader/windows-guest"]);
+    } else if options.os == Guest::Cachyos {
+        build.args(["--features", "hv-loader/cachyos-guest"]);
+    }
+    if options.vtpm {
+        build.args(["--features", "hv-core/vtpm"]);
+    }
+    if options.overlay {
+        build.args(["--features", "hv-core/overlay"]);
+    }
+    if options.silent {
         let features: Vec<String> = IMAGES
             .iter()
             .map(|(package, _, _)| format!("{package}/quiet"))
@@ -47,16 +91,21 @@ pub fn stage(release: bool, silent: bool) -> Result<PathBuf> {
     }
     proc::run(&mut build, "it ships with the Rust toolchain")?;
 
-    let profile = if release { "release" } else { "debug" };
+    let profile = match options.profile {
+        Profile::Release => "release",
+        Profile::Debug => "debug",
+    };
     let artifacts = root.join("target/x86_64-unknown-uefi").join(profile);
-    let dir = paths::esp_dir();
+    let dir = paths::esp_dir()?;
     if dir.exists() {
         fs::remove_dir_all(&dir)
             .with_context(|| format!("failed to clear stale ESP at {}", dir.display()))?;
     }
     for (_, image, destination) in IMAGES {
         let to = dir.join(destination);
-        let parent = to.parent().expect("every ESP destination has a parent");
+        let parent = to
+            .parent()
+            .with_context(|| format!("{} has no parent directory", to.display()))?;
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
         fs::copy(artifacts.join(image), &to)

@@ -69,6 +69,28 @@ pub const CONDITIONAL: InterceptBitmap = codes([
 /// while it follows the address spaces the guest's guest loads.
 pub const ADDRESS_SPACE_LOADS: InterceptBitmap = codes([CR3_WRITE]);
 
+/// `#DB` and `DR0`–`DR7` reads/writes intercepted while hardware-breakpoint
+/// kprobes are armed in L0.
+pub const KPROBE_INTERCEPTS: InterceptBitmap = codes([
+    exception(1),
+    ExitCode::read_debug_register(0),
+    ExitCode::read_debug_register(1),
+    ExitCode::read_debug_register(2),
+    ExitCode::read_debug_register(3),
+    ExitCode::read_debug_register(4),
+    ExitCode::read_debug_register(5),
+    ExitCode::read_debug_register(6),
+    ExitCode::read_debug_register(7),
+    ExitCode::write_debug_register(0),
+    ExitCode::write_debug_register(1),
+    ExitCode::write_debug_register(2),
+    ExitCode::write_debug_register(3),
+    ExitCode::write_debug_register(4),
+    ExitCode::write_debug_register(5),
+    ExitCode::write_debug_register(6),
+    ExitCode::write_debug_register(7),
+]);
+
 /// Reads and writes of the task-priority register, which need a closer look
 /// whenever the guest's guest runs without virtualized interrupt masking.
 ///
@@ -233,6 +255,9 @@ bitflags! {
         /// This hypervisor follows the address spaces the guest's guest loads,
         /// so the [`ADDRESS_SPACE_LOADS`] are intercepted.
         const ADDRESS_SPACES = 1 << 6;
+        /// L0 hardware-breakpoint kprobes are armed, so [`KPROBE_INTERCEPTS`]
+        /// are intercepted and routed through `decide` before L1 sees them.
+        const KPROBE = 1 << 7;
     }
 }
 
@@ -272,11 +297,15 @@ pub const fn compose(requested: InterceptBitmap, inputs: Inputs) -> Composed {
     if inputs.contains(Inputs::ADDRESS_SPACES) {
         required = required.union(ADDRESS_SPACE_LOADS);
     }
+    let decide = CONDITIONAL.union(dependent).union(KPROBE_INTERCEPTS);
+    if inputs.contains(Inputs::KPROBE) {
+        required = required.union(KPROBE_INTERCEPTS);
+    }
     let wanted = requested.intersection(accepted);
     Composed {
         route: Route {
             reflect: wanted.difference(L0_OWNED).words(),
-            decide: CONDITIONAL.union(dependent).words(),
+            decide: decide.words(),
         },
         intercepts: wanted
             .difference(STRIPPED)
@@ -416,9 +445,9 @@ mod tests {
     use svm::{ExitCode, intercept::InterceptBitmap};
 
     use super::{
-        ACCEPTED, ADDRESS_SPACE_LOADS, ARMED_WAIT, CONDITIONAL, CR8_ACCESS, Inputs, L0_OWNED,
-        L0_REQUIRED, Routed, STRIPPED, TLBSYNC, VGIF_VIRTUALIZED, VMSAVE_VIRTUALIZED, compose,
-        route,
+        ACCEPTED, ADDRESS_SPACE_LOADS, ARMED_WAIT, CONDITIONAL, CR8_ACCESS, Inputs,
+        KPROBE_INTERCEPTS, L0_OWNED, L0_REQUIRED, Routed, STRIPPED, TLBSYNC, VGIF_VIRTUALIZED,
+        VMSAVE_VIRTUALIZED, compose, route,
     };
 
     /// Every combination of the inputs.
@@ -466,6 +495,7 @@ mod tests {
                     let accepted = ACCEPTED.intercepts(code)
                         || (inputs.contains(Inputs::TLBSYNC) && TLBSYNC.intercepts(code));
                     let expected = if CONDITIONAL.intercepts(code)
+                        || KPROBE_INTERCEPTS.intercepts(code)
                         || (!inputs.contains(Inputs::INTERRUPT_MASKING)
                             && CR8_ACCESS.intercepts(code))
                     {
@@ -528,7 +558,8 @@ mod tests {
                             && VGIF_VIRTUALIZED.intercepts(code))
                         || (inputs.contains(Inputs::IO_PORTS) && code == ExitCode::IOIO)
                         || (inputs.contains(Inputs::ADDRESS_SPACES)
-                            && ADDRESS_SPACE_LOADS.intercepts(code));
+                            && ADDRESS_SPACE_LOADS.intercepts(code))
+                        || (inputs.contains(Inputs::KPROBE) && KPROBE_INTERCEPTS.intercepts(code));
                     let expected = (requested.intercepts(code)
                         && accepted
                         && !STRIPPED.intercepts(code)
@@ -615,6 +646,44 @@ mod tests {
         }
         let unprotected = compose(InterceptBitmap::EMPTY, Inputs::empty());
         assert!(!unprotected.intercepts.intercepts(ExitCode::IOIO));
+    }
+
+    #[test]
+    fn kprobe_intercepts_route_through_decide_only_while_armed() {
+        let debug = super::exception(1);
+        let inactive = compose(InterceptBitmap::EMPTY, Inputs::empty());
+        assert!(!inactive.intercepts.intercepts(debug));
+        assert!(
+            !inactive
+                .intercepts
+                .intercepts(ExitCode::read_debug_register(0))
+        );
+        assert!(
+            !inactive
+                .intercepts
+                .intercepts(ExitCode::write_debug_register(7))
+        );
+        // Always in `decide` so toggling kprobes mid-flight takes effect before
+        // the next `VMRUN` recomposes the route.
+        assert_eq!(route(&inactive.route, debug), Routed::Decide(debug));
+
+        for requested in [
+            InterceptBitmap::EMPTY,
+            InterceptBitmap::EMPTY
+                .with(debug)
+                .with(ExitCode::write_debug_register(7)),
+        ] {
+            let active = compose(requested, Inputs::KPROBE);
+            for code in [
+                debug,
+                ExitCode::read_debug_register(0),
+                ExitCode::write_debug_register(7),
+            ] {
+                assert!(active.intercepts.intercepts(code));
+                assert_eq!(route(&active.route, code), Routed::Decide(code));
+                assert_eq!(active.route.reflects(code), requested.intercepts(code));
+            }
+        }
     }
 
     #[test]

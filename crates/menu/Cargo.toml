@@ -1,0 +1,19 @@
+[package]
+name = "menu"
+description = "The loader's boot menu: what it shows, what a key or the mouse does to it, and the file its choices are kept in"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The surface the menu is drawn on, and the text on it.
+display = { workspace = true }
+# The switches a hypervisor image offers.
+handoff = { workspace = true }
+log = { workspace = true }
+thiserror = { workspace = true }
+# The identifier partitions are told apart by.
+uefi-raw = { workspace = true }
+
+[lints]
+workspace = true

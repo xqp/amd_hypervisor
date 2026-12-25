@@ -7,9 +7,25 @@
 //! whichever comes first of the host's moment and the guest's next expiry,
 //! and an expiry of either arrives on a vector of the host's.
 //!
-//! While the host has no moment, nothing here runs: the guest's timer is the
-//! real timer exactly as this crate has always given it, and the one thing
+//! Until the host first has a moment, nothing here runs: the guest's timer is
+//! the real timer exactly as this crate has always given it, and the one thing
 //! every reach of it asks first is a flag that says so.
+//!
+//! # Kept for good once guest runs are bounded
+//!
+//! Taking and giving back are a score of uncached register accesses between
+//! them, each of which is an exit of its own on a virtualized machine. A bound
+//! on every guest run is a moment set at nearly every entry and taken off at
+//! every sleep, so giving the timer back whenever there was no moment would
+//! spend that on each sleep of the guest's. From the first [`preempt`] on, the
+//! host therefore keeps the timer, and without a moment of its own it counts
+//! towards the guest's next expiry alone.
+//!
+//! For the same reason the real timer is not moved to a *later* moment while
+//! the guest runs: an expiry that comes early finds nothing due and arms for
+//! what is, which costs one exit at most, where moving it would cost every
+//! change of a deadline. Only [`preempt_off`] arms it exactly, because an early
+//! expiry there would wake a processor that is about to sleep.
 //!
 //! # Taking and giving back
 //!
@@ -85,6 +101,16 @@ use crate::{
 /// these deadlines or the rates they are counted at are not known, or
 /// [`VlapicError::Apic`] if the real timer could not be taken.
 pub fn set_host_deadline(source: HostSource, deadline: Option<u64>) -> Result<(), VlapicError> {
+    appoint(source, deadline, Moved::Changed)
+}
+
+/// Sets or takes off `source`'s deadline as [`set_host_deadline`] does, and
+/// brings the real timer into step as `moved` asks.
+///
+/// # Errors
+///
+/// As [`set_host_deadline`].
+fn appoint(source: HostSource, deadline: Option<u64>, moved: Moved) -> Result<(), VlapicError> {
     let vlapic = current()?;
     vlapic.host_timer().check()?;
     let local = apic::local()?;
@@ -113,11 +139,12 @@ pub fn set_host_deadline(source: HostSource, deadline: Option<u64>) -> Result<()
         if let Some(held) = kept.as_mut() {
             passed(vlapic, held.deadlines.set(source, deadline, now));
             held.waiting = false;
+            held.resident |= source == HostSource::Preempt && deadline.is_some();
         }
         if deadline.is_some() {
             vlapic.diagnostics().host_armed();
         }
-        let result = settle(vlapic, local, &mut kept, now, Moved::Changed);
+        let result = settle(vlapic, local, &mut kept, now, moved);
         #[cfg(not(feature = "no-crash"))]
         vlapic.record(
             Event::new(
@@ -230,6 +257,80 @@ pub fn retry_external(waiting: bool) -> Result<(), VlapicError> {
 /// spending a while with its flag clear pays a few exits for it rather than a
 /// storm.
 const EXTERNAL_RETRY_NANOS: u64 = 50_000;
+
+/// Keeps a deadline of [`HostSource::Preempt`]'s on this processor's timer so
+/// that no single guest run outlasts the preemption quantum.
+///
+/// A guest that neither halts nor programs a timer of its own gives the exit
+/// loop no exit to regain the processor on, and a physical interrupt the host
+/// has nothing pending to raise never comes. Without this such a guest — a
+/// compute- or spin-bound one, or a guest's guest left running one — holds the
+/// processor until the crash watchdog stops the machine. The deadline below is
+/// the backstop: once it passes the host's own vector is raised, the guest
+/// exits, and the exit loop renews the deadline for the next run.
+///
+/// Called at every guest entry, it costs a programming of the timer only when
+/// no deadline of its own is still counting: a deadline already set and not yet
+/// fired is left as it stands, so an entry after an ordinary exit pays nothing.
+///
+/// # Errors
+///
+/// As [`set_host_deadline`]. The caller then has only the exits it would have
+/// had anyway, so a guest run is not bounded until the next entry that programs
+/// the deadline succeeds.
+pub fn preempt() -> Result<(), VlapicError> {
+    let vlapic = current()?;
+    let host = vlapic.host_timer();
+    let bit = HostSource::Preempt.bit();
+    // A deadline that has not fired is still counting towards the next
+    // preemption; leave it, so an entry after an ordinary exit costs nothing.
+    if host.preempting.load(Ordering::Relaxed) && host.due.load(Ordering::Acquire) & bit == 0 {
+        return Ok(());
+    }
+    host.due.fetch_and(!bit, Ordering::AcqRel);
+    host.preempting.store(false, Ordering::Relaxed);
+    let rates = rates(vlapic).ok_or(VlapicError::NoHostDeadline)?;
+    let deadline =
+        processor::timestamp().saturating_add(rates.timestamp.ticks_ceil(PREEMPT_QUANTUM_NANOS));
+    set_host_deadline(HostSource::Preempt, Some(deadline))?;
+    host.preempting.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Takes the [`HostSource::Preempt`] deadline off this processor's timer where
+/// one is set, for while no guest runs here.
+///
+/// Called where the processor leaves its guest for a while — a run that ends,
+/// or a sleep taken in the guest's place — so that the backstop does not wake
+/// an idle processor every quantum. The next guest entry sets it again. The
+/// real timer is left armed for exactly the first moment anything still needs,
+/// so this comes after every other deadline the sleep sets.
+///
+/// # Errors
+///
+/// As [`set_host_deadline`]; a deadline left on only costs the spurious exits
+/// it was there to avoid.
+pub fn preempt_off() -> Result<(), VlapicError> {
+    let vlapic = current()?;
+    let host = vlapic.host_timer();
+    if !host.preempting.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    host.due
+        .fetch_and(!HostSource::Preempt.bit(), Ordering::AcqRel);
+    appoint(HostSource::Preempt, None, Moved::Resting)?;
+    host.preempting.store(false, Ordering::Relaxed);
+    Ok(())
+}
+
+/// How long one guest run may last before the host's timer pulls the processor
+/// back into the exit loop.
+///
+/// Long against an exit and against the periods an operating system schedules
+/// its own timer at, so a well-behaved guest never meets it and pays nothing;
+/// short against the crash watchdog's patience, so a guest that would meet it
+/// is preempted long before the watchdog would stop the machine.
+const PREEMPT_QUANTUM_NANOS: u64 = 10_000_000;
 
 /// Claims the vector the host's deadlines arrive on.
 ///
@@ -403,6 +504,9 @@ pub(crate) struct HostTimer {
     /// Whether [`retry_external`] has a deadline set that has not been taken
     /// off. Only this processor reads or writes it.
     retrying: AtomicBool,
+    /// Whether [`preempt`] has a deadline set that has not been taken off or
+    /// fired. Only this processor reads or writes it.
+    preempting: AtomicBool,
     /// A programming failure that forbids further guest entry.
     failed: AtomicBool,
     /// The deadline and the guest's timer, while the real timer is the host's.
@@ -417,6 +521,7 @@ impl HostTimer {
             due: AtomicU8::new(0),
             stray: AtomicBool::new(false),
             retrying: AtomicBool::new(false),
+            preempting: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             kept: Mutex::new(None),
         }
@@ -540,6 +645,9 @@ struct Held {
     /// Whether it was armed for a periodic expiry of the guest's, to give the
     /// timer back there.
     waiting: bool,
+    /// Whether the host keeps the timer even while it has no deadline, which
+    /// it does from the first bound on a guest run.
+    resident: bool,
 }
 
 /// What has happened since the real timer was last armed.
@@ -547,6 +655,9 @@ struct Held {
 enum Moved {
     /// Something changed what it should be armed for.
     Changed,
+    /// As that, and the processor is about to sleep, so an expiry before the
+    /// first moment anything needs would wake it for nothing.
+    Resting,
     /// As that, and the guest's timer expired.
     Expired,
     /// It ran out.
@@ -626,6 +737,7 @@ fn take(vlapic: &Vlapic, local: LocalApic, now: u64) -> Result<Held, VlapicError
         rates,
         armed: None,
         waiting: false,
+        resident: false,
     })
 }
 
@@ -653,13 +765,11 @@ fn settle(
         now,
         held.rates,
         held.waiting && expired,
+        held.resident,
     ) {
         Plan::Arm(at) => {
             held.waiting = deadline.is_none();
-            // Once armed for a moment, the real timer is left counting towards
-            // it until it runs out: re-arming for the same moment would be an
-            // uncached write for nothing.
-            if moved == Moved::Fired || held.armed != Some(at) {
+            if rearms(held.armed, at, moved) {
                 let count = held.rates.countdown(at.saturating_sub(now));
                 let result = arm(&local.timer(), &mut held.armed, at, count);
                 #[cfg(not(feature = "no-crash"))]
@@ -701,6 +811,18 @@ fn settle(
                 })?;
             }
         }
+        // Stopped only ahead of a sleep: an expiry nothing is due at costs a
+        // running guest one exit, and leaves the timer stopped by itself.
+        Plan::Rest => {
+            held.waiting = false;
+            let stops = moved == Moved::Resting && held.armed.is_some();
+            if stops || moved == Moved::Fired {
+                held.armed = None;
+            }
+            if stops {
+                local.timer().reload(0).inspect_err(|_| failed(vlapic))?;
+            }
+        }
         Plan::Release(restart) => {
             // Restoration reaches physical hardware directly. Keep the only
             // remaining guest countdown until every programming step succeeds.
@@ -715,6 +837,21 @@ fn settle(
         }
     }
     Ok(())
+}
+
+/// Whether the real timer, last armed for `armed`, has to be armed again to
+/// count towards `at`.
+///
+/// Always once it has run out, and never for the moment it is already counting
+/// towards, which would be an uncached write for nothing. One armed for an
+/// earlier moment is left alone too unless the processor is about to sleep: it
+/// is armed for the right one when it runs out.
+fn rearms(armed: Option<u64>, at: u64, moved: Moved) -> bool {
+    match moved {
+        Moved::Fired => true,
+        Moved::Resting => armed != Some(at),
+        Moved::Changed | Moved::Expired => armed.is_none_or(|armed| at < armed),
+    }
 }
 
 /// Gives up the saved countdown only after all physical restore steps succeed.
@@ -1011,6 +1148,20 @@ mod tests {
     }
 
     #[test]
+    fn a_running_guest_keeps_an_early_arm_and_a_sleep_corrects_it() {
+        for moved in [Moved::Changed, Moved::Expired] {
+            assert!(rearms(None, 200, moved));
+            assert!(rearms(Some(300), 200, moved));
+            assert!(!rearms(Some(200), 200, moved));
+            assert!(!rearms(Some(100), 200, moved));
+        }
+        assert!(rearms(Some(100), 200, Moved::Resting));
+        assert!(rearms(Some(300), 200, Moved::Resting));
+        assert!(!rearms(Some(200), 200, Moved::Resting));
+        assert!(rearms(Some(200), 200, Moved::Fired));
+    }
+
+    #[test]
     fn a_programming_failure_survives_ownership_changes() {
         let timer = HostTimer::new();
         assert_eq!(timer.check(), Ok(()));
@@ -1047,6 +1198,7 @@ mod tests {
             rates,
             armed: None,
             waiting: false,
+            resident: false,
         });
         host.held.store(true, Ordering::Release);
         assert_eq!(

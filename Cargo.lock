@@ -393,6 +393,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 name = "config"
 version = "0.1.0"
 dependencies = [
+ "handoff",
  "spoof",
 ]
 
@@ -572,6 +573,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsn"
+version = "0.1.0"
+dependencies = [
+ "config",
+ "emulate",
+ "log",
+ "npt",
+ "paging",
+ "partition",
+ "pci",
+ "spoof",
+ "x86_64",
+]
+
+[[package]]
 name = "either"
 version = "1.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -647,12 +663,14 @@ dependencies = [
  "hypercall",
  "idle",
  "inject",
+ "kprobe",
  "log",
  "memory",
  "nested",
  "npt",
  "ntos",
  "nvme",
+ "overlay",
  "paging",
  "partition",
  "pci",
@@ -765,6 +783,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 name = "handoff"
 version = "0.1.0"
 dependencies = [
+ "bitflags",
  "thiserror",
  "uefi-raw",
 ]
@@ -830,6 +849,7 @@ dependencies = [
  "crash",
  "descriptors",
  "dimm",
+ "dsn",
  "emulate",
  "exits",
  "handoff",
@@ -838,6 +858,7 @@ dependencies = [
  "log",
  "nested",
  "npt",
+ "overlay",
  "paging",
  "partition",
  "pci",
@@ -866,13 +887,16 @@ name = "hv-loader"
 version = "0.1.0"
 dependencies = [
  "clock",
+ "display",
  "handoff",
  "log",
+ "menu",
  "paging",
  "serial",
  "snapshot",
  "thiserror",
  "uefi",
+ "uefi-raw",
  "x86_64",
 ]
 
@@ -998,6 +1022,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "kprobe"
+version = "0.1.0"
+dependencies = [
+ "config",
+ "hypercall",
+ "spin 0.12.2",
+ "spoof",
+]
+
+[[package]]
+name = "kprobe-tool"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hypercall",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1089,6 +1132,17 @@ dependencies = [
  "thiserror",
  "vcpu",
  "x86_64",
+]
+
+[[package]]
+name = "menu"
+version = "0.1.0"
+dependencies = [
+ "display",
+ "handoff",
+ "log",
+ "thiserror",
+ "uefi-raw",
 ]
 
 [[package]]
@@ -1253,6 +1307,26 @@ name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
+
+[[package]]
+name = "overlay"
+version = "0.1.0"
+dependencies = [
+ "bitfield-struct",
+ "clock",
+ "cpu",
+ "emulate",
+ "handoff",
+ "log",
+ "noto-sans-mono-bitmap",
+ "npt",
+ "paging",
+ "partition",
+ "pci",
+ "spin 0.12.2",
+ "svm",
+ "x86_64",
+]
 
 [[package]]
 name = "ovmf-prebuilt"

@@ -25,8 +25,9 @@
 use core::arch::asm;
 
 use crate::{
-    ApicDump, Arguments, Command, Dump, InjectBlock, InjectResult, MachineDump, NestedDump,
-    NtosDump, NtosLayout, NtosTracking, Status, VtpmDump, XhciDump, XhciList,
+    ApicDump, Arguments, Command, Dump, InjectBlock, InjectResult, KprobeDump, KprobeInstall,
+    MachineDump, NestedDump, NtosDump, NtosLayout, NtosTracking, Status, VtpmDump, XhciDump,
+    XhciList,
 };
 
 /// Asks for everything the calling processor's interrupt controllers hold.
@@ -189,6 +190,31 @@ pub fn ntos_untrack(into: &mut NtosTracking) -> Answer {
 /// buffer holds a dump this build reads.
 pub fn ntos_dump(into: &mut NtosDump) -> Answer {
     copy_out(Command::NTOS_DUMP, into)
+}
+
+/// Installs or updates a kernel-function hardware breakpoint and writes the
+/// updated slot snapshot into `into`.
+pub fn kprobe_install(spec: &KprobeInstall, into: &mut KprobeDump) -> Answer {
+    let arguments = Arguments::with_input(
+        core::ptr::from_mut(into) as u64,
+        size_of::<KprobeDump>() as u64,
+        core::ptr::from_ref(spec) as u64,
+        size_of::<KprobeInstall>() as u64,
+    );
+    // SAFETY: `into` and `spec` are live borrows for the whole hypercall,
+    // properly aligned, and both types implement `Wire` with no padding.
+    unsafe { issue(Command::KPROBE_INSTALL, arguments) }
+}
+
+/// Removes all installed kernel-function hardware breakpoints and writes the
+/// cleared snapshot into `into`.
+pub fn kprobe_clear(into: &mut KprobeDump) -> Answer {
+    copy_out(Command::KPROBE_CLEAR, into)
+}
+
+/// Snapshots all kernel-function hardware breakpoints and counters into `into`.
+pub fn kprobe_dump(into: &mut KprobeDump) -> Answer {
+    copy_out(Command::KPROBE_DUMP, into)
 }
 
 /// Issues `command`, whose answer is a `D`, into the borrowed `into`.

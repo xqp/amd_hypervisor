@@ -82,6 +82,7 @@ use emulate::EmulateError;
 use memory::{MemoryError, NestedTables, Remembered};
 use paging::{DirectMap, Frames, PagingError};
 use partition::{Partition, PartitionError};
+use processor::SvmFeatures;
 use svm::{CleanBits, ControlArea, ExitCode, intercept::Intercepts2Flags};
 use thiserror::Error;
 use vcpu::{AuxiliarySlot, AvicLimits, BlockId, Invalid, Limits, Vcpu, VcpuError};
@@ -129,9 +130,10 @@ pub struct Nested {
     /// Whether the machine lets a guest execute the broadcast invalidations
     /// only where its block says so, rather than always.
     invlpgb: bool,
-    /// Whether an `INIT` is held for the guest's global interrupt flag, which
-    /// keeps its `STGI` intercepted to say when the flag is set.
-    init_held: bool,
+    /// Whether an `INIT` or a non-maskable interrupt is held for the guest's
+    /// global interrupt flag, which keeps its `STGI` intercepted to say when
+    /// the flag is set.
+    event_held: bool,
     /// How many times this processor has gone from one level to the other, or
     /// been reset: what ends a monitor the running guest armed, as any far
     /// control transfer between its `MONITOR` and its `MWAIT` ends one.
@@ -139,6 +141,9 @@ pub struct Nested {
     /// Whether the writes of `CR3` of the guest's guests on this processor are
     /// intercepted so that the address spaces they load are seen.
     address_spaces: AddressSpaces,
+    /// L0 hardware-breakpoint kprobe state mirrored onto L2 VMCBs and stripped
+    /// on reflection back into L1.
+    kprobe: KprobeState,
     /// The counts of the guest's guests' exits on this processor.
     census: NestedCensus,
     /// What this processor found to be ordinary memory of the guest's while
@@ -152,6 +157,18 @@ pub struct Nested {
     /// A cell, because the question is asked by the decisions about the
     /// guest's guest's entries, which only read everything else.
     quiet: Cell<Option<u32>>,
+}
+
+/// L0 hardware-breakpoint kprobe interception and reflection masks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct KprobeState {
+    /// Whether L0 kprobes are armed for the guest's guests.
+    active: bool,
+    /// `DR7` bitmask owned by L0 kprobes (stripped when reflecting to L1).
+    dr7_mask: u64,
+    /// `DR6` `B0`–`B3` bitmask owned by L0 kprobes (stripped when reflecting to
+    /// L1).
+    l0_slots: u8,
 }
 
 /// What a guest's `VMRUN` leaves to be restored when it ends that its own
@@ -192,6 +209,9 @@ impl Nested {
     ///
     /// `l0_msrs` is the permission map intercepting every register this
     /// hypervisor answers for the guest, which every processor shares.
+    /// `allowed` restricts the nested-SVM extensions advertised to the guest;
+    /// each bit is intersected with the host's own capabilities and with the
+    /// dependencies enforced by [`Advertised::with_features`].
     ///
     /// # Errors
     ///
@@ -206,6 +226,7 @@ impl Nested {
         frames: &mut Frames,
         window: DirectMap,
         l0_msrs: &'static MsrMap,
+        allowed: SvmFeatures,
     ) -> Result<Self, NestedError> {
         let machine = processor::svm().ok_or(NestedError::NoSvm)?;
         let block = partition.l2_asids().ok_or(NestedError::NoAsids)?;
@@ -231,10 +252,11 @@ impl Nested {
         };
         Ok(Self {
             svm: VirtualSvm::new(),
-            view: Advertised::new(
+            view: Advertised::with_features(
                 &machine,
                 asids.advertised(),
                 partition.composing().is_some(),
+                allowed,
             ),
             asids,
             limits,
@@ -250,9 +272,10 @@ impl Nested {
             invlpgb: machine
                 .features
                 .contains(processor::SvmFeatures::INVLPGB_TLBSYNC),
-            init_held: false,
+            event_held: false,
             transfers: 0,
             address_spaces: AddressSpaces::Native,
+            kprobe: KprobeState::default(),
             census: NestedCensus::new(),
             remembered: Remembered::new(),
             quiet: Cell::new(None),
@@ -370,6 +393,43 @@ impl Nested {
         }
     }
 
+    /// Selects whether L0 hardware-breakpoint kprobes (`#DB` and `DR0`–`DR7`)
+    /// are intercepted for the guest's guests on this processor, and records
+    /// the L0 `DR7`/`DR6` masks stripped on reflection into L1.
+    pub fn intercept_kprobe(&mut self, vcpu: &mut Vcpu, active: bool, dr7_mask: u64, l0_slots: u8) {
+        self.kprobe.dr7_mask = dr7_mask;
+        self.kprobe.l0_slots = l0_slots;
+        if self.kprobe.active == active {
+            return;
+        }
+        self.kprobe.active = active;
+        let Level::Inner(slot) = self.level else {
+            return;
+        };
+        let held = self.slots.slot(slot);
+        if vcpu.selected() != held.block() {
+            return;
+        }
+        let before = vcpu.control().intercept_bitmap();
+        let after = if active {
+            before.union(route::KPROBE_INTERCEPTS)
+        } else {
+            before
+                .difference(route::KPROBE_INTERCEPTS)
+                .union(route::KPROBE_INTERCEPTS.intersection(held.route().reflected()))
+        };
+        if after != before {
+            vcpu.control_mut().set_intercept_bitmap(after);
+            vcpu.soil(CleanBits::INTERCEPTS);
+        }
+    }
+
+    /// Whether the guest's control block for `slot` asked to be told of `code`.
+    #[must_use]
+    pub fn reflects(&self, slot: AuxiliarySlot, code: ExitCode) -> bool {
+        self.slots.slot(slot).route().reflects(code)
+    }
+
     /// What an exit reporting `code` from the guest's guest in `slot` is
     /// owed, decided by the route its block was built with and before any
     /// other work for the exit.
@@ -466,7 +526,7 @@ impl Nested {
         self.transfers = self.transfers.wrapping_add(1);
         self.slots.forget(vcpu, partition);
         self.svm.reset();
-        self.init_held = false;
+        self.event_held = false;
         self.host.stepped = false;
         self.quiet.set(None);
         self.set_gif(vcpu, true);
@@ -481,15 +541,16 @@ impl Nested {
         core::mem::replace(&mut self.host.stepped, false)
     }
 
-    /// Records whether an `INIT` is held for the guest's global interrupt
-    /// flag, and keeps the guest's `STGI` intercepted while it is: where the
-    /// guest's own block keeps the flag the instruction otherwise sets it
-    /// without an exit, and nothing would say the `INIT` can be taken.
-    pub fn hold_init(&mut self, vcpu: &mut Vcpu, held: bool) {
-        if self.init_held == held {
+    /// Records whether an `INIT`, or a non-maskable interrupt the processor
+    /// cannot hold itself, is held for the guest's global interrupt flag, and
+    /// keeps the guest's `STGI` intercepted while one is: where the guest's own
+    /// block keeps the flag the instruction otherwise sets it without an exit,
+    /// and nothing would say the event can be taken.
+    pub fn hold_event(&mut self, vcpu: &mut Vcpu, held: bool) {
+        if self.event_held == held {
             return;
         }
-        self.init_held = held;
+        self.event_held = held;
         self.intercept(vcpu);
     }
 
@@ -507,7 +568,7 @@ impl Nested {
     /// Two pairs are run for the guest that way: `VMLOAD` and `VMSAVE` where
     /// the guest's block has their virtualization on, and `STGI` and `CLGI`
     /// where it has its own global interrupt flag — but for `STGI` while an
-    /// `INIT` is held for that flag.
+    /// event is held for that flag.
     fn intercept(&self, vcpu: &mut Vcpu) {
         let control = vcpu.primary_control();
         let mut run = Intercepts2Flags::empty();
@@ -520,7 +581,7 @@ impl Nested {
         if run.is_empty() {
             return;
         }
-        let held = if self.init_held {
+        let held = if self.event_held {
             run.intersection(Intercepts2Flags::STGI)
         } else {
             Intercepts2Flags::empty()

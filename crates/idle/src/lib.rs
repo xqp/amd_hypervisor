@@ -4,15 +4,15 @@
 //! sleep that the machine's firmware decided: `HLT`; `MWAIT` or `MWAITX` on a
 //! line of memory `MONITOR` or `MONITORX` armed; and a read of a port the
 //! firmware's ACPI namespace names as the way into a deeper idle state. None of
-//! them can be left to run as they are. The interrupts a guest is owed are
-//! decided by the hypervisor and handed over at an entry, and a processor
+//! them can be left to run while the guest may be owed something. Interrupts
+//! are decided by the hypervisor and handed over at an entry, and a processor
 //! asleep inside its guest is one no entry reaches: an interrupt that is owed
 //! and not yet given is not a reason the hardware knows to wake it for.
 //!
-//! So each is intercepted, and answered by the host making the same request in
-//! the guest's place — halting, waiting on the same line of the machine's
-//! memory with the guest's own hint, or reading the same port — with its own
-//! interrupts free to reach it. Whatever depth that request takes this
+//! So each that may be is intercepted, and answered by the host making the same
+//! request in the guest's place — halting, waiting on the same line of the
+//! machine's memory with the guest's own hint, or reading the same port — with
+//! its own interrupts free to reach it. Whatever depth that request takes this
 //! processor to is the depth the guest asked for, because it is the guest's own
 //! request: a port firmware tied to the deepest core state puts the core in
 //! that state, here as it would without a hypervisor. What the host adds is

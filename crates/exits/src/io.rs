@@ -29,6 +29,10 @@ struct Native;
 
 impl Ports for Native {
     fn input(&mut self, port: u16, width: IoWidth) -> u32 {
+        #[cfg(feature = "overlay")]
+        if let Some(value) = overlay::io_input(port, width) {
+            return value;
+        }
         if config::DIMM
             && let Some(value) = dimm::service::input(port, width)
         {
@@ -57,6 +61,10 @@ impl Ports for Native {
     }
 
     fn output(&mut self, port: u16, width: IoWidth, value: u32) {
+        #[cfg(feature = "overlay")]
+        if overlay::io_output(port, width, value) {
+            return;
+        }
         if config::DIMM && dimm::service::output(port, width, value) {
             return;
         }

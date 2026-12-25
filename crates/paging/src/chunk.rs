@@ -44,6 +44,10 @@ use crate::{as_u64, as_usize, buddy};
 /// Bytes in the smallest page this subsystem allocates or maps.
 pub const FRAME_SIZE: u64 = 4096;
 
+/// Pages backing each processor's 512 KiB host stack, excluding both guards.
+/// The boot processor and application processors share the guest exit path.
+pub const HOST_STACK_PAGES: u64 = 512 * 1024 / FRAME_SIZE;
+
 /// Bytes in the reserved chunk.
 ///
 /// Twice as much where the guest may run guests of its own, because the tables

@@ -398,6 +398,8 @@ pub(super) enum Restart {
 pub(super) enum Plan {
     /// Count towards this moment and expire there.
     Arm(u64),
+    /// Count towards nothing, and stay the host's.
+    Rest,
     /// Take the guest's timer back, restarted this way.
     Release(Restart),
 }
@@ -410,13 +412,25 @@ pub(super) enum Plan {
 /// not counted towards. Without one, the guest's timer is handed back — or,
 /// for a periodic count not yet at an expiry, the real timer counts to that
 /// expiry and the question is asked again there.
+///
+/// Where the host keeps the timer for good, as `resident` says, it is never
+/// handed back: without a deadline it counts towards the guest's next delivery
+/// alone, or rests where there is none.
 pub(super) fn plan(
     host: Option<u64>,
     guest: &Software,
     now: u64,
     rates: Rates,
     at_expiry: bool,
+    resident: bool,
 ) -> Plan {
+    if resident {
+        return host
+            .into_iter()
+            .chain(guest.next_delivery(rates))
+            .min()
+            .map_or(Plan::Rest, Plan::Arm);
+    }
     if let Some(host) = host {
         return Plan::Arm(
             guest
@@ -760,21 +774,28 @@ mod tests {
         let timer = captured(HardwareMode::OneShot, 1_000, 400, false);
         let guest = START + 30 * 400;
         assert_eq!(
-            plan(Some(guest + 1), &timer, START, rates(), false),
+            plan(Some(guest + 1), &timer, START, rates(), false, false),
             Plan::Arm(guest)
         );
         assert_eq!(
-            plan(Some(guest - 1), &timer, START, rates(), false),
+            plan(Some(guest - 1), &timer, START, rates(), false, false),
             Plan::Arm(guest - 1)
         );
         // A masked guest timer is not counted towards.
         let masked = captured(HardwareMode::OneShot, 1_000, 400, true);
         assert_eq!(
-            plan(Some(guest + 1), &masked, START, rates(), false),
+            plan(Some(guest + 1), &masked, START, rates(), false, false),
             Plan::Arm(guest + 1)
         );
         assert_eq!(
-            plan(Some(guest + 1), &Software::stopped(), START, rates(), false),
+            plan(
+                Some(guest + 1),
+                &Software::stopped(),
+                START,
+                rates(),
+                false,
+                false
+            ),
             Plan::Arm(guest + 1)
         );
     }
@@ -783,17 +804,42 @@ mod tests {
     fn without_a_host_deadline_the_guests_timer_is_released() {
         let timer = captured(HardwareMode::OneShot, 1_000, 400, false);
         assert_eq!(
-            plan(None, &timer, START, rates(), false),
+            plan(None, &timer, START, rates(), false, false),
             Plan::Release(Restart::Count(400))
         );
         let periodic = captured(HardwareMode::Periodic, 1_000, 400, false);
         assert_eq!(
-            plan(None, &periodic, START, rates(), false),
+            plan(None, &periodic, START, rates(), false, false),
             Plan::Arm(START + 30 * 400)
         );
         assert_eq!(
-            plan(None, &Software::stopped(), START, rates(), false),
+            plan(None, &Software::stopped(), START, rates(), false, false),
             Plan::Release(Restart::Stopped)
+        );
+    }
+
+    #[test]
+    fn a_resident_host_counts_for_the_guest_instead_of_releasing() {
+        let timer = captured(HardwareMode::OneShot, 1_000, 400, false);
+        let guest = START + 30 * 400;
+        assert_eq!(
+            plan(None, &timer, START, rates(), false, true),
+            Plan::Arm(guest)
+        );
+        assert_eq!(
+            plan(Some(guest - 1), &timer, START, rates(), false, true),
+            Plan::Arm(guest - 1)
+        );
+        let periodic = captured(HardwareMode::Periodic, 1_000, 400, false);
+        assert_eq!(
+            plan(None, &periodic, START, rates(), true, true),
+            Plan::Arm(guest)
+        );
+        let masked = captured(HardwareMode::OneShot, 1_000, 400, true);
+        assert_eq!(plan(None, &masked, START, rates(), false, true), Plan::Rest);
+        assert_eq!(
+            plan(None, &Software::stopped(), START, rates(), false, true),
+            Plan::Rest
         );
     }
 

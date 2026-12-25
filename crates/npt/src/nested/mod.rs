@@ -191,11 +191,35 @@ struct Counts {
     forsaken: AtomicU64,
     /// Times frames were reclaimed.
     reclaimed: AtomicU64,
+    /// Times an unsynced page was brought up to date and watched again. Read
+    /// against `flooded`: when the two track each other, pages are being
+    /// unwatched and rewatched in a loop rather than settling.
+    rewatched: AtomicU64,
+    /// Calls to [`Composer::written`] and the timestamp ticks spent in them,
+    /// which is the cost a guest's writes of its own tables put on its exits.
+    written_calls: AtomicU64,
+    written_ticks: AtomicU64,
+    /// Working calls to [`Composer::sync`] — those a flush point found
+    /// anything unsynced — and the timestamp ticks spent in them, which is the
+    /// cost the flush points put on bringing unsynced pages up to date.
+    sync_calls: AtomicU64,
+    sync_ticks: AtomicU64,
+    /// The most pages the unsynced list has held at once.
+    unsynced_peak: AtomicU32,
 }
 
 /// One more of something counted.
 fn count(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Adds the timestamp ticks from `start` until now to `counter`, for the time
+/// spent in a measured span. Wrapping, because only the difference is read.
+fn count_ticks(counter: &AtomicU64, start: u64) {
+    counter.fetch_add(
+        processor::timestamp().wrapping_sub(start),
+        Ordering::Relaxed,
+    );
 }
 
 /// What a description of one address of a guest's guest is to say.
@@ -317,6 +341,12 @@ impl Composer {
                 flooded: AtomicU64::new(0),
                 forsaken: AtomicU64::new(0),
                 reclaimed: AtomicU64::new(0),
+                rewatched: AtomicU64::new(0),
+                written_calls: AtomicU64::new(0),
+                written_ticks: AtomicU64::new(0),
+                sync_calls: AtomicU64::new(0),
+                sync_ticks: AtomicU64::new(0),
+                unsynced_peak: AtomicU32::new(0),
             },
         })
     }
@@ -359,6 +389,19 @@ impl Composer {
             counts.flooded.load(Ordering::Relaxed),
             counts.forsaken.load(Ordering::Relaxed),
             counts.reclaimed.load(Ordering::Relaxed),
+        );
+        let written_calls = counts.written_calls.load(Ordering::Relaxed);
+        let written_ticks = counts.written_ticks.load(Ordering::Relaxed);
+        let sync_calls = counts.sync_calls.load(Ordering::Relaxed);
+        let sync_ticks = counts.sync_ticks.load(Ordering::Relaxed);
+        info!(
+            "{who}: {} pages rewatched, unsynced list peaked at {}; {written_calls} writes handled \
+             in {written_ticks} ticks ({} each), {sync_calls} flush-point syncs in {sync_ticks} \
+             ticks ({} each)",
+            counts.rewatched.load(Ordering::Relaxed),
+            counts.unsynced_peak.load(Ordering::Relaxed),
+            written_ticks.checked_div(written_calls).unwrap_or(0),
+            sync_ticks.checked_div(sync_calls).unwrap_or(0),
         );
     }
 
@@ -565,6 +608,7 @@ impl Composer {
     /// derived from what the guest overwrote is exactly what the guest has to
     /// flush itself, and does.
     pub fn written(&self, npt: &Npt, page: PhysAddr, bytes: Range<u16>) -> Written {
+        let start = processor::timestamp();
         // The write before the composed entries are read: the other half of
         // what a description does between withholding its leaf and reading
         // the guest's entries again, so that either the description sees the
@@ -598,6 +642,9 @@ impl Composer {
                     self.give_up(&tracker, page);
                 }
                 self.publish(&tracker);
+                self.counts
+                    .unsynced_peak
+                    .fetch_max(self.unsynced.load(Ordering::Relaxed), Ordering::Relaxed);
             }
             // Releasing, after the write: a holder that finds the count moved
             // finds the write in the page.
@@ -606,6 +653,8 @@ impl Composer {
             }
         }
         self.retire(npt);
+        count(&self.counts.written_calls);
+        count_ticks(&self.counts.written_ticks, start);
         Written { flooded }
     }
 
@@ -715,6 +764,7 @@ impl Composer {
         if self.unsynced.load(Ordering::Relaxed) == 0 {
             return;
         }
+        let start = processor::timestamp();
         {
             let mut tracker = self.tracker.lock();
             for at in 0..tracker.listed() {
@@ -726,6 +776,7 @@ impl Composer {
                     kept &= self.resync(page, shadow, &mut judge);
                 }
                 if kept && tracker.rewatch(npt, page) {
+                    count(&self.counts.rewatched);
                     // Counted afresh, now that its writes are reported again.
                     for shadow in tracker.shadows(&self.shadows, page) {
                         if let Some(record) = self.shadows.get(shadow.table) {
@@ -738,6 +789,8 @@ impl Composer {
             self.publish(&tracker);
         }
         self.retire(npt);
+        count(&self.counts.sync_calls);
+        count_ticks(&self.counts.sync_ticks, start);
     }
 
     /// How many of the guest's pages are pending: watched only on the

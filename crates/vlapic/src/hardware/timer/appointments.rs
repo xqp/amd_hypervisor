@@ -18,15 +18,25 @@ pub enum HostSource {
     /// The exit loop, ending a monitored wait of its guest's on a processor
     /// whose own wait instruction keeps no time.
     Wait,
+    /// The exit loop, bounding how long one guest run may last so that a guest
+    /// that neither halts nor programs a timer cannot hold the processor past
+    /// the preemption quantum.
+    Preempt,
 }
 
 impl HostSource {
     /// Every source, in the order the watchdog prints outstanding deadlines.
     #[cfg(not(feature = "no-crash"))]
-    pub const ALL: [Self; Self::COUNT] = [Self::Vtpm, Self::Xhci, Self::External, Self::Wait];
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Vtpm,
+        Self::Xhci,
+        Self::External,
+        Self::Wait,
+        Self::Preempt,
+    ];
 
     /// How many sources there are.
-    const COUNT: usize = 4;
+    const COUNT: usize = 5;
 
     /// Its place among the deadlines.
     const fn index(self) -> usize {
@@ -89,6 +99,7 @@ mod tests {
         HostSource::Xhci,
         HostSource::External,
         HostSource::Wait,
+        HostSource::Preempt,
     ];
 
     #[test]

@@ -98,6 +98,7 @@ extern crate alloc;
 mod command;
 mod controller;
 mod identify;
+mod iommu;
 mod regs;
 
 use alloc::vec::Vec;
@@ -144,12 +145,23 @@ pub fn adopt(partition: &'static Partition) -> Result<(), NvmeError> {
     let (controllers, owed) = paging::with(|space| {
         let mut controllers = Vec::new();
         let mut owed = Change::None;
+        let mut iommu_cache: Option<(pci::Segment, Option<&'static iommu::Iommu>)> = None;
         for function in topology
             .functions()
             .iter()
             .filter(|function| function.class().is_nvme())
         {
-            let controller = Controller::take(partition, space, function);
+            let segment = function.address().segment();
+            let iommu = match iommu_cache {
+                Some((cached, found)) if cached == segment => found,
+                _ => {
+                    let found = iommu::Iommu::discover(space, topology, segment);
+                    iommu_cache = Some((segment, found));
+                    found
+                }
+            };
+            let translator = iommu::Translator::new(iommu, function.address());
+            let controller = Controller::take(partition, space, function, translator);
             let controller = match controller {
                 Ok(controller) => controller,
                 Err(error) => {

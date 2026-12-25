@@ -8,6 +8,7 @@
 
 use core::fmt::Debug;
 
+use menu::Unresolved;
 use paging::PagingError;
 use thiserror::Error;
 use uefi::Status;
@@ -49,12 +50,18 @@ pub enum LoaderError {
     /// No filesystem volume contained the guest image.
     #[error("no filesystem volume contains the guest image")]
     GuestImageMissing,
-    /// Several filesystem volumes contained the guest image.
-    #[error("more than one filesystem volume contains the guest image")]
+    /// Several filesystem volumes contained the guest image, and nobody chose
+    /// between them.
+    #[error(
+        "more than one filesystem volume contains the guest image; choose one in the boot menu"
+    )]
     GuestImageAmbiguous,
     /// The configured UEFI path could not be represented as a device path.
     #[error("could not construct the guest image device path")]
     GuestPath,
+    /// The boot menu's settings are not a text file of a sensible size.
+    #[error("the boot menu's settings are not a text this loader wrote")]
+    SettingsUnreadable,
     /// Firmware's memory map does not fit the space the chunk sets aside for
     /// it. Truncating it would hand the hypervisor a map that silently omits
     /// memory, so the boot stops instead.
@@ -64,6 +71,12 @@ pub enum LoaderError {
         entries: usize,
         /// Descriptors the chunk's metadata region holds.
         capacity: usize,
+    },
+    /// A count is too large for the handoff field that carries it.
+    #[error("a count of {count} does not fit the handoff's 32-bit field")]
+    HandoffCount {
+        /// The count.
+        count: usize,
     },
     /// Firmware's memory map does not describe a region the loader reserved,
     /// so the region would not be reachable through the direct map the
@@ -110,8 +123,19 @@ impl LoaderError {
             | Self::NotARegularFile
             | Self::GuestImageAmbiguous
             | Self::GuestPath
+            | Self::SettingsUnreadable
+            | Self::HandoffCount { .. }
             | Self::NotInMemoryMap { .. }
             | Self::ProbeTooSmall { .. } => Status::LOAD_ERROR,
+        }
+    }
+}
+
+impl From<Unresolved> for LoaderError {
+    fn from(unresolved: Unresolved) -> Self {
+        match unresolved {
+            Unresolved::Missing => Self::GuestImageMissing,
+            Unresolved::Ambiguous => Self::GuestImageAmbiguous,
         }
     }
 }

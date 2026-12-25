@@ -29,7 +29,7 @@
 //! difference between a hypervisor that can describe its own interrupt path
 //! and one whose guest starves while it tries: a UART line long enough to be
 //! useful takes longer to send than the guest gets to run between two exits,
-//! and a scrolled framebuffer line costs thousands of uncached stores. Which
+//! and a framebuffer line costs thousands of uncached stores. Which
 //! is why the screen retires before the guest runs rather than fighting it
 //! for the display, and why `quiet` exists for machines whose log nobody reads.
 //!

@@ -173,8 +173,10 @@ impl Nested {
         to.set_cr4(save.cr4);
         to.set_cr3(save.cr3);
         to.set_cr0(save.cr0);
-        to.set_dr7(save.dr7);
-        to.set_dr6(save.dr6);
+        // Strip L0's kprobe breakpoint bits when reflecting L2 back to L1 so
+        // the guest hypervisor never sees L0's DR7 enables or DR6 triggers.
+        to.set_dr7(save.dr7 & !self.kprobe.dr7_mask);
+        to.set_dr6(save.dr6 & !u64::from(self.kprobe.l0_slots));
         to.set_rflags(save.rflags);
         to.set_rip(save.rip);
         to.set_rsp(save.rsp);

@@ -71,7 +71,7 @@
 //! one virtual processor per physical processor, which is what a pass-through
 //! hypervisor is, satisfies both by construction.
 
-use core::ptr::NonNull;
+use core::{arch::asm, ptr::NonNull};
 
 use log::info;
 use paging::{DirectMap, Frames};
@@ -730,6 +730,50 @@ impl Vcpu {
     /// taken, and the host performs it.
     pub fn intercept_address_space_loads(&mut self, intercepted: bool) {
         if intercept_write(self.primary_control_mut(), CR3_WRITE, intercepted) {
+            self.soil_block(BlockId::Primary, CleanBits::INTERCEPTS);
+        }
+    }
+
+    /// Selects interception of `#DB` and `MOV DR0..=DR7` reads and writes on
+    /// the primary control block while hardware-breakpoint kprobes are armed.
+    ///
+    /// When `keep_debug` is `true`, clearing kprobe intercepts leaves `#DB`
+    /// intercepted (for example while software-emulated `GIF` is clear).
+    pub fn intercept_kprobe(&mut self, intercepted: bool, keep_debug: bool) {
+        /// Exception vector 1 (`#DB`) bit in the 32-bit exception intercept
+        /// vector.
+        const DEBUG_EXCEPTION_BIT: u32 = 1 << 1;
+        /// Read and write bits for `DR0`–`DR7` in `DebugRegisterIntercepts`.
+        const DR0_TO_DR7_MASK: u32 = 0x00FF_00FF;
+
+        let control = self.primary_control_mut();
+        let dr_before = control.intercept_debug_registers;
+        let exc_before = control.intercept_exceptions;
+        let (dr, exc) = if intercepted {
+            (
+                svm::intercept::DebugRegisterIntercepts::from_bits(
+                    dr_before.bits() | DR0_TO_DR7_MASK,
+                ),
+                svm::intercept::ExceptionIntercepts::from_bits(
+                    exc_before.bits() | DEBUG_EXCEPTION_BIT,
+                ),
+            )
+        } else {
+            let exc_bits = if keep_debug {
+                exc_before.bits() | DEBUG_EXCEPTION_BIT
+            } else {
+                exc_before.bits() & !DEBUG_EXCEPTION_BIT
+            };
+            (
+                svm::intercept::DebugRegisterIntercepts::from_bits(
+                    dr_before.bits() & !DR0_TO_DR7_MASK,
+                ),
+                svm::intercept::ExceptionIntercepts::from_bits(exc_bits),
+            )
+        };
+        if dr != dr_before || exc != exc_before {
+            control.intercept_debug_registers = dr;
+            control.intercept_exceptions = exc;
             self.soil_block(BlockId::Primary, CleanBits::INTERCEPTS);
         }
     }
@@ -1444,6 +1488,51 @@ impl<'a> VmloadSet<'a> {
     #[must_use]
     pub const fn gs(&self) -> &'a Segment {
         &self.save.gs
+    }
+}
+
+/// Reads one of the processor's four hardware breakpoint address registers
+/// (`DR0`–`DR3`), returning zero for any out-of-range index.
+///
+/// # Safety
+///
+/// Must execute at CPL 0 with host debug breakpoints disabled (which SVM
+/// guarantees after `#VMEXIT`).
+#[must_use]
+pub unsafe fn read_debug_register(register: u8) -> u64 {
+    let value: u64;
+    // SAFETY: caller guarantees CPL 0 host context where reading DR0..=DR3 is
+    // architectural and side-effect free.
+    unsafe {
+        match register {
+            0 => asm!("mov {}, dr0", out(reg) value, options(nomem, nostack, preserves_flags)),
+            1 => asm!("mov {}, dr1", out(reg) value, options(nomem, nostack, preserves_flags)),
+            2 => asm!("mov {}, dr2", out(reg) value, options(nomem, nostack, preserves_flags)),
+            3 => asm!("mov {}, dr3", out(reg) value, options(nomem, nostack, preserves_flags)),
+            _ => return 0,
+        }
+    }
+    value
+}
+
+/// Writes one of the processor's four hardware breakpoint address registers
+/// (`DR0`–`DR3`), ignoring any out-of-range index.
+///
+/// # Safety
+///
+/// Must execute at CPL 0 with host `DR7` breakpoints disabled so writing
+/// `DR0`–`DR3` cannot trigger a host `#DB`.
+pub unsafe fn write_debug_register(register: u8, value: u64) {
+    // SAFETY: caller guarantees CPL 0 host context with host DR7 breakpoints
+    // disabled, so updating DR0..=DR3 only affects the guest after VMRUN.
+    unsafe {
+        match register {
+            0 => asm!("mov dr0, {}", in(reg) value, options(nomem, nostack, preserves_flags)),
+            1 => asm!("mov dr1, {}", in(reg) value, options(nomem, nostack, preserves_flags)),
+            2 => asm!("mov dr2, {}", in(reg) value, options(nomem, nostack, preserves_flags)),
+            3 => asm!("mov dr3, {}", in(reg) value, options(nomem, nostack, preserves_flags)),
+            _ => {}
+        }
     }
 }
 

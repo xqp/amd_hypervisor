@@ -13,10 +13,13 @@ use vcpu::Vcpu;
 use crate::tpm;
 
 /// Takes the machine's USB host controllers over, at the end of firmware's
-/// boot services. Each one that cannot be is left to the guest as it is.
+/// boot services. Each one that cannot be is left to the guest as it is, and
+/// so are all of them in a boot that chose to go without the layer.
 #[cfg(feature = "xhci")]
 pub(crate) fn take_over(partition: &'static Partition) {
-    xhci::machine::take_over(partition);
+    if config::xhci() {
+        xhci::machine::take_over(partition);
+    }
 }
 
 /// Nothing: the image does not take the controllers over.

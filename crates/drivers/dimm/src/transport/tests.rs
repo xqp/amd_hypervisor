@@ -425,3 +425,21 @@ fn ddr5_broadcast_mode_change_invalidates_every_endpoint_on_its_route() {
         );
     }
 }
+
+#[test]
+fn ddr4_page_one_read_succeeds_when_status_carries_inuse_bit() {
+    const INUSE: u8 = 0x40;
+    let mut eeprom = Eeprom::new(Generation::Ddr4);
+    let mut transport = Transport::new(0, vec![endpoint(Generation::Ddr4, 0x50, 0, 0)]).unwrap();
+    let mut bus = |transaction: &Transaction| {
+        let mut response = eeprom.execute(transaction);
+        response.status |= INUSE;
+        response
+    };
+    let select = transport.execute(&mut bus, &request(0x37, Protocol::Byte, false, 0));
+    assert!(select.succeeded());
+    // DDR4 serial starts at absolute offset 325 (page 1, offset 69).
+    let serial = transport.execute(&mut bus, &request(0x50, Protocol::WordData, true, 69));
+    assert!(serial.succeeded());
+    assert_eq!(&serial.data[..2], &[0x51, 0x62]);
+}
