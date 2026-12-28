@@ -18,7 +18,7 @@ use crate::{
         self, LIBOS_MAX_REGION_ARGS, LIBOS_REGION_ARG_LEN, MSG_ELEMENT_HEADER_LEN,
         MsgElementHeader, QueueLocations,
     },
-    regs::{self, DOORBELL_PAGE, MAILBOX_PAGE, PAGE},
+    regs::{self, GSP_PAGE, PAGE},
 };
 
 /// Maximum spin iterations while waiting for the GSP to post a
@@ -33,14 +33,14 @@ const ELEMENT_BUF_LEN: usize = 4096;
 /// Size of the `libos_init_args` table read from guest physical memory.
 const INIT_ARGS_BUF_LEN: usize = LIBOS_MAX_REGION_ARGS * LIBOS_REGION_ARG_LEN;
 
-/// Offset of `PGSP_FALCON_MAILBOX0` within [`MAILBOX_PAGE`].
-const MAILBOX0_OFFSET: u64 = regs::PGSP_FALCON_MAILBOX0 - MAILBOX_PAGE;
+/// Offset of `PGSP_FALCON_MAILBOX0` within [`GSP_PAGE`].
+const MAILBOX0_OFFSET: u64 = regs::PGSP_FALCON_MAILBOX0 - GSP_PAGE;
 
-/// Offset of `PGSP_FALCON_MAILBOX1` within [`MAILBOX_PAGE`].
-const MAILBOX1_OFFSET: u64 = regs::PGSP_FALCON_MAILBOX1 - MAILBOX_PAGE;
+/// Offset of `PGSP_FALCON_MAILBOX1` within [`GSP_PAGE`].
+const MAILBOX1_OFFSET: u64 = regs::PGSP_FALCON_MAILBOX1 - GSP_PAGE;
 
-/// Offset of `PGSP_QUEUE_HEAD` within [`DOORBELL_PAGE`].
-const QUEUE_HEAD_OFFSET: u64 = regs::PGSP_QUEUE_HEAD - DOORBELL_PAGE;
+/// Offset of `PGSP_QUEUE_HEAD` within [`GSP_PAGE`].
+const QUEUE_HEAD_OFFSET: u64 = regs::PGSP_QUEUE_HEAD - GSP_PAGE;
 
 /// One NVIDIA GPU taken over at `ExitBootServices`.
 pub(crate) struct Controller {
@@ -50,9 +50,9 @@ pub(crate) struct Controller {
     bar0: PhysAddr,
     /// Extent of BAR0 in bytes.
     extent: u64,
-    /// Direct uncached mapping of the doorbell page so the submission doorbell
-    /// can be rung *before* polling `msgq` for a `GET_GID_INFO` response.
-    doorbells: Mapping,
+    /// Direct uncached mapping of the GSP register page so mailbox and
+    /// doorbell writes can be forwarded directly to hardware.
+    gsp_page: Mapping,
     /// Mutable GSP state tracked across mailbox and doorbell writes.
     state: Mutex<GspState>,
 }
@@ -117,13 +117,13 @@ impl Controller {
                 base: base.as_u64(),
             });
         }
-        // SAFETY: the doorbell page is a 4 KiB MMIO register page inside BAR0
+        // SAFETY: `GSP_PAGE` is a 4 KiB MMIO register page inside BAR0
         // and the emulator leaves it `Hardware::Untouched`, so this mapping is
         // the sole host mapping of those registers. Uncached-minus ensures
-        // every doorbell write reaches the GPU immediately.
-        let doorbells = unsafe {
+        // every mailbox and doorbell write reaches the GPU immediately.
+        let gsp_page = unsafe {
             space.map_physical(
-                base + DOORBELL_PAGE,
+                base + GSP_PAGE,
                 PAGE,
                 Protection::ReadWrite,
                 CacheType::UncachedMinus,
@@ -133,28 +133,20 @@ impl Controller {
             partition,
             bar0: base,
             extent,
-            doorbells,
+            gsp_page,
             state: Mutex::new(GspState::new()),
         })))
     }
 
-    /// The two 4 KiB BAR0 pages this driver traps writes on: the GSP Falcon
-    /// mailbox page and the GSP queue doorbell page.
-    pub(crate) fn regions(controller: &'static Self) -> [Region; 2] {
-        [
-            Region {
-                gpa: controller.bar0 + MAILBOX_PAGE,
-                bytes: PAGE,
-                trap: Some(Trap::Writes),
-                device: Box::new(Mailbox(controller)),
-            },
-            Region {
-                gpa: controller.bar0 + DOORBELL_PAGE,
-                bytes: PAGE,
-                trap: Some(Trap::Writes),
-                device: Box::new(Doorbell(controller)),
-            },
-        ]
+    /// The 4 KiB BAR0 page this driver traps writes on, covering both the GSP
+    /// Falcon mailbox registers and the GSP queue doorbell register.
+    pub(crate) fn regions(controller: &'static Self) -> [Region; 1] {
+        [Region {
+            gpa: controller.bar0 + GSP_PAGE,
+            bytes: PAGE,
+            trap: Some(Trap::Writes),
+            device: Box::new(GspPage(controller)),
+        }]
     }
 
     /// Logs the adopted GPU's BAR0 location and size.
@@ -209,15 +201,18 @@ impl Controller {
         }
     }
 
-    /// Handles a write to the GSP doorbell page.
+    /// Handles a write to the GSP register page.
     ///
-    /// Writes to offsets other than `NV_PGSP_QUEUE_HEAD` are forwarded
-    /// immediately with no lock taken. Writes to `NV_PGSP_QUEUE_HEAD` inspect
-    /// the newly submitted `cmdq` element; only `GET_GID_INFO` requests wait
-    /// for and spoof their `msgq` reply.
-    fn doorbell_write(&self, offset: u64, width: Width, value: u64) {
+    /// Writes to offsets other than `NV_PGSP_FALCON_MAILBOX0/1` and
+    /// `NV_PGSP_QUEUE_HEAD` are forwarded immediately with no lock taken.
+    fn page_write(&self, offset: u64, width: Width, value: u64) {
+        if offset == MAILBOX0_OFFSET || offset == MAILBOX1_OFFSET {
+            self.mailbox_write(offset, value);
+            self.write_mmio(offset, width, value);
+            return;
+        }
         if offset != QUEUE_HEAD_OFFSET {
-            self.ring(offset, width, value);
+            self.write_mmio(offset, width, value);
             return;
         }
 
@@ -235,7 +230,7 @@ impl Controller {
         };
 
         let Some(queues) = queues else {
-            self.ring(offset, width, value);
+            self.write_mmio(offset, width, value);
             return;
         };
 
@@ -243,7 +238,7 @@ impl Controller {
         let watched_seq = self.inspect_cmdq(queues, prev_head);
 
         // Ring the real hardware doorbell so the GSP processes the command.
-        self.ring(offset, width, value);
+        self.write_mmio(offset, width, value);
 
         if let Some(seq_num) = watched_seq {
             self.wait_and_spoof_reply(queues, seq_num);
@@ -312,17 +307,35 @@ impl Controller {
         );
     }
 
-    /// Performs a volatile MMIO write to the mapped doorbell page at the
+    /// Performs a volatile MMIO read from the mapped GSP register page at the
+    /// guest's exact access width.
+    fn read_mmio(&self, offset: u64, width: Width) -> Data {
+        let addr = self.gsp_page.addr() + offset;
+        // SAFETY: `offset` is bounded by the 4 KiB GSP register region
+        // registered with `emulate`, and `self.gsp_page` maps that exact 4 KiB
+        // uncached MMIO page for the lifetime of `self`.
+        let value = unsafe {
+            match width {
+                Width::Byte => u64::from(addr.as_ptr::<u8>().read_volatile()),
+                Width::Word => u64::from(addr.as_ptr::<u16>().read_volatile()),
+                Width::Long => u64::from(addr.as_ptr::<u32>().read_volatile()),
+                Width::Quad | Width::Vector => addr.as_ptr::<u64>().read_volatile(),
+            }
+        };
+        Data::from_u64(value, width)
+    }
+
+    /// Performs a volatile MMIO write to the mapped GSP register page at the
     /// guest's exact access width.
     #[expect(
         clippy::cast_possible_truncation,
         reason = "the value came from a Data of this width, so the bits above it are already clear"
     )]
-    fn ring(&self, offset: u64, width: Width, value: u64) {
-        let addr = self.doorbells.addr() + offset;
-        // SAFETY: `offset` is bounded by the 4 KiB doorbell region registered
-        // with `emulate`, and `self.doorbells` maps that exact 4 KiB uncached
-        // MMIO page for the lifetime of `self`.
+    fn write_mmio(&self, offset: u64, width: Width, value: u64) {
+        let addr = self.gsp_page.addr() + offset;
+        // SAFETY: `offset` is bounded by the 4 KiB GSP register region
+        // registered with `emulate`, and `self.gsp_page` maps that exact 4 KiB
+        // uncached MMIO page for the lifetime of `self`.
         unsafe {
             match width {
                 Width::Byte => addr.as_mut_ptr::<u8>().write_volatile(value as u8),
@@ -349,35 +362,11 @@ fn queue_slot_addr(queue_phys: u64, queue_size: u64, slot_idx: u32) -> Option<Ph
     Some(PhysAddr::new(queue_phys.checked_add(offset)?))
 }
 
-/// BAR0 GSP Falcon mailbox page, exposed as an `emulate::Device`.
-struct Mailbox(&'static Controller);
+/// BAR0 GSP register page (mailbox + queue doorbell), exposed as an
+/// `emulate::Device`.
+struct GspPage(&'static Controller);
 
-impl Device for Mailbox {
-    fn capability(&self) -> Capability {
-        Capability::scalar()
-    }
-
-    fn hardware(&self) -> Hardware {
-        Hardware::Reached
-    }
-
-    fn read(&self, access: Read<'_>) -> Data {
-        access
-            .hardware()
-            .unwrap_or_else(|| Data::from_u64(0, access.width()))
-    }
-
-    fn write(&self, access: Write<'_>) -> Commit {
-        self.0
-            .mailbox_write(access.offset(), access.value().as_u64());
-        Commit::Hardware
-    }
-}
-
-/// BAR0 GSP queue doorbell page, exposed as an `emulate::Device`.
-struct Doorbell(&'static Controller);
-
-impl Device for Doorbell {
+impl Device for GspPage {
     fn capability(&self) -> Capability {
         Capability::scalar()
     }
@@ -387,12 +376,12 @@ impl Device for Doorbell {
     }
 
     fn read(&self, access: Read<'_>) -> Data {
-        Data::from_u64(0, access.width())
+        self.0.read_mmio(access.offset(), access.width())
     }
 
     fn write(&self, access: Write<'_>) -> Commit {
         self.0
-            .doorbell_write(access.offset(), access.width(), access.value().as_u64());
+            .page_write(access.offset(), access.width(), access.value().as_u64());
         Commit::Discard
     }
 }

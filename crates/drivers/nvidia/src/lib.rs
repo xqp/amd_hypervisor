@@ -3,12 +3,13 @@
 //! Modern NVIDIA GPUs (Turing and newer) run their Resource Manager inside the
 //! on-die GPU System Processor (GSP) and communicate with the host driver over
 //! shared-memory ring buffers (`cmdq` / `msgq`) signaled via BAR0 doorbells.
-//! This driver traps writes to two 4 KiB BAR0 pages per NVIDIA GPU:
+//! This driver traps writes to the 4 KiB BAR0 GSP register page (`0x110000`)
+//! per NVIDIA GPU, which holds both:
 //!
-//! - The GSP Falcon mailbox page (`NV_PGSP_FALCON_MAILBOX0/1`), to learn the
-//!   physical addresses of `cmdq` and `msgq` from `libos_init_args` at GSP
+//! - The GSP Falcon mailbox registers (`NV_PGSP_FALCON_MAILBOX0/1`), to learn
+//!   the physical addresses of `cmdq` and `msgq` from `libos_init_args` at GSP
 //!   boot.
-//! - The GSP doorbell page (`NV_PGSP_QUEUE_HEAD`), to watch for
+//! - The GSP doorbell register (`NV_PGSP_QUEUE_HEAD`), to watch for
 //!   `NV2080_CTRL_CMD_GPU_GET_GID_INFO` RPCs, wait for the GSP's reply in
 //!   `msgq`, replace the returned GPU UUID deterministically from
 //!   [`config::serial_seed`], and update the `GSP_MSG_QUEUE_ELEMENT` checksum.

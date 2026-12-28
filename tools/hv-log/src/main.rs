@@ -14,6 +14,10 @@ use std::{
 
 use hypercall::{Answer, Dump, LogDump, Status};
 
+/// Guest page size used to fault every page of the dump buffer before the
+/// hypercall.
+const PAGE_SIZE: usize = 4096;
+
 fn main() -> ExitCode {
     let output_path = match parse_args(env::args().skip(1)) {
         Ok(path) => path,
@@ -27,6 +31,7 @@ fn main() -> ExitCode {
     // so all-zeroes is a valid bit pattern. Allocating directly on the heap
     // avoids overflowing Windows' 1 MiB default thread stack for a 16 MiB dump.
     let mut dump: Box<LogDump> = unsafe { Box::<LogDump>::new_zeroed().assume_init() };
+    fault_in(&mut dump);
     match hypercall::log_dump(&mut dump) {
         Answer::Status(Status::Ok) => {}
         Answer::Status(status) => {
@@ -88,4 +93,27 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<PathBuf>
         return Err("hv-log: unexpected extra arguments".into());
     }
     Ok(Some(PathBuf::from(first)))
+}
+
+/// Faults every page of `dump` into the guest's page tables with a volatile
+/// write.
+///
+/// Windows satisfies large zeroed heap allocations with demand-zero pages that
+/// have no present PTE until written; the hypervisor walks the guest's page
+/// tables without injecting page faults, so untouched pages are refused as
+/// unmapped.
+fn fault_in(dump: &mut LogDump) {
+    let base = core::ptr::from_mut(dump).cast::<u8>();
+    let len = size_of::<LogDump>();
+    let mut offset = 0;
+    while offset < len {
+        // SAFETY: `offset < size_of::<LogDump>()`, so `base.add(offset)` lies
+        // within the uniquely borrowed `LogDump`, which is `#[repr(C)]` with
+        // no padding so writing zero to any byte preserves a valid value.
+        unsafe { base.add(offset).write_volatile(0) };
+        offset += PAGE_SIZE;
+    }
+    // SAFETY: `len - 1 < size_of::<LogDump>()` (since `LogDump` is non-empty),
+    // so the final byte lies within the uniquely borrowed `LogDump`.
+    unsafe { base.add(len - 1).write_volatile(0) };
 }
