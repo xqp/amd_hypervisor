@@ -26,8 +26,8 @@ use core::arch::asm;
 
 use crate::{
     ApicDump, Arguments, Command, Dump, InjectBlock, InjectResult, KprobeDump, KprobeInstall,
-    MachineDump, NestedDump, NtosDump, NtosLayout, NtosTracking, Status, VtpmDump, XhciDump,
-    XhciList,
+    LogDump, MachineDump, NestedDump, NtosDump, NtosLayout, NtosTracking, Status, VtpmDump,
+    XhciDump, XhciList,
 };
 
 /// Asks for everything the calling processor's interrupt controllers hold.
@@ -215,6 +215,11 @@ pub fn kprobe_clear(into: &mut KprobeDump) -> Answer {
 /// Snapshots all kernel-function hardware breakpoints and counters into `into`.
 pub fn kprobe_dump(into: &mut KprobeDump) -> Answer {
     copy_out(Command::KPROBE_DUMP, into)
+}
+
+/// Snapshots the hypervisor's in-memory log ring buffer into `into`.
+pub fn log_dump(into: &mut LogDump) -> Answer {
+    copy_out(Command::LOG_DUMP, into)
 }
 
 /// Issues `command`, whose answer is a `D`, into the borrowed `into`.

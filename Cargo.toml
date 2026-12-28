@@ -14,6 +14,7 @@ members = [
     "crates/drivers/dimm",
     "crates/drivers/dsn",
     "crates/drivers/ethernet",
+    "crates/drivers/nvidia",
     "crates/drivers/nvme",
     "crates/drivers/tpm",
     "crates/handoff",
@@ -52,6 +53,7 @@ members = [
     "crates/xtask",
     "tools/apic-dump",
     "tools/debug-dump",
+    "tools/hv-log",
     "tools/kprobe",
     "tools/mem-bench",
     "tools/mouse",
@@ -144,6 +146,7 @@ menu = { path = "crates/menu" }
 # A guest running guests of its own: what it is told the extension can do, the
 # registers it programs it through, and whose exit each exit of its guests is.
 nested = { path = "crates/nested" }
+nvidia = { path = "crates/drivers/nvidia" }
 nvme = { path = "crates/drivers/nvme" }
 npt = { path = "crates/npt" }
 # Which process each address space a Windows kernel loads belongs to, followed

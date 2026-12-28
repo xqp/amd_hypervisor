@@ -405,6 +405,9 @@ impl Firmware {
             if let Err(error) = ethernet::adopt(partition) {
                 warn!("exits: the ethernet controllers could not be taken over: {error}");
             }
+            if let Err(error) = nvidia::adopt(partition) {
+                warn!("exits: the nvidia gpus could not be taken over: {error}");
+            }
             // The machine's TPM is taken over in the same moment: firmware has
             // measured everything it will into it and nothing of the guest's
             // has driven it yet, and its pages are backed while barriers cost

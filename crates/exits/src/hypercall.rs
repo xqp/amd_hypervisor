@@ -58,12 +58,12 @@ use hypercall::{
     ABSENT, Answer, ApicDump, Arguments, Avic, AvicFlags, BANK_SLOTS, ClockSource, Command,
     DebtKind, Decoded, Dump, DumpHeader, Emulated, EmulatedFlags, Exits, GuestFlags, Header,
     Hypercalls, InjectBlock, InjectEvent, InjectResult, KprobeDump, KprobeInstall, LOGICAL_ENTRIES,
-    LVT_ENTRIES, MACHINE_CODES, MAX_EVENTS, MAX_PROCESSES, MachineDump, MachinePresent, Memory,
-    Mode, NESTED_CODES, NestedBlock, NestedCounts, NestedDump, NestedExits, NestedFormat,
-    NestedGuest, NestedPresent, NestedSlot, NtosDump, NtosLayout, NtosLevel, NtosPresent,
-    NtosProcess, NtosTracking, PAGE_BYTES, PHYSICAL_ENTRIES, Present, Real, RealFlags, Request,
-    SOURCES, SPARSE_CODES, STATUSES, SlotFlags, SourceState, SparseCount, Startup, Status, Time,
-    TimeFlags, TimerMode, UNKNOWN, VtpmDump, VtpmPresent, Wire, XhciDump, XhciList,
+    LVT_ENTRIES, LogDump, LogPresent, MACHINE_CODES, MAX_EVENTS, MAX_PROCESSES, MachineDump,
+    MachinePresent, Memory, Mode, NESTED_CODES, NestedBlock, NestedCounts, NestedDump, NestedExits,
+    NestedFormat, NestedGuest, NestedPresent, NestedSlot, NtosDump, NtosLayout, NtosLevel,
+    NtosPresent, NtosProcess, NtosTracking, PAGE_BYTES, PHYSICAL_ENTRIES, Present, Real, RealFlags,
+    Request, SOURCES, SPARSE_CODES, STATUSES, SlotFlags, SourceState, SparseCount, Startup, Status,
+    Time, TimeFlags, TimerMode, UNKNOWN, VtpmDump, VtpmPresent, Wire, XhciDump, XhciList,
 };
 use log::trace;
 use memory::{Linear, NestedTables, Viewed, Written};
@@ -197,6 +197,7 @@ fn serve(
         Command::KPROBE_INSTALL => kprobe_install(vcpu, partition, tables, request),
         Command::KPROBE_CLEAR => kprobe_clear(vcpu, partition, tables, request),
         Command::KPROBE_DUMP => kprobe_dump(vcpu, partition, tables, request),
+        Command::LOG_DUMP => log_dump(vcpu, partition, tables, request),
         Command::STOP => stop(vcpu, partition, sources.nested),
         #[cfg(not(feature = "no-crash"))]
         Command::HANG => {
@@ -1164,6 +1165,48 @@ fn write_kprobe_dump(vcpu: &Vcpu, buffer: &Buffer<'_>) -> Result<(), Status> {
     let mut dump = ::kprobe::dump(0, 0, 0, 0);
     dump.header = dump_header::<KprobeDump>(vcpu, dump.header.present);
     buffer.dump(&dump)
+}
+
+/// Snapshots the hypervisor's in-memory log ring buffer into the caller's
+/// [`LogDump`] buffer.
+fn log_dump(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    request: Request,
+) -> Status {
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<LogDump>(),
+        |buffer| {
+            serial::with_snapshot(|first, second, total_written| {
+                let len = (first.len() + second.len()).min(hypercall::LOG_DUMP_BYTES);
+                let first_len = first.len().min(len);
+                let second_len = (len - first_len).min(second.len());
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "len is bounded by LOG_DUMP_BYTES (16 MiB), which fits in u32"
+                )]
+                let len_u32 = len as u32;
+                let mut meta = [0u8; 16];
+                meta[0..8].copy_from_slice(&total_written.to_le_bytes());
+                meta[8..12].copy_from_slice(&len_u32.to_le_bytes());
+                buffer.section(offset_of!(LogDump, total_written), &meta)?;
+                let bytes_off = offset_of!(LogDump, bytes);
+                if first_len > 0 {
+                    buffer.section(bytes_off, &first[..first_len])?;
+                }
+                if second_len > 0 {
+                    buffer.section(bytes_off + first_len, &second[..second_len])?;
+                }
+                let header = dump_header::<LogDump>(vcpu, LogPresent::LOG);
+                buffer.section(0, header.wire())
+            })
+        },
+    )
 }
 
 /// Tells [`ntos`] where the guest's kernel keeps its structures, and writes the

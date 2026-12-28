@@ -1,0 +1,33 @@
+[package]
+name = "nvidia"
+description = "NVIDIA GSP-RM RPC interposition that replaces GPU UUIDs with deterministic spoofed identities"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+config = { workspace = true }
+emulate = { workspace = true }
+log = { workspace = true }
+memory = { workspace = true }
+npt = { workspace = true }
+paging = { workspace = true }
+partition = { workspace = true }
+pci = { workspace = true }
+spin = { workspace = true }
+spoof = { workspace = true }
+thiserror = { workspace = true }
+x86_64 = { workspace = true }
+
+[features]
+# Keeps feature-gated runtime types identical across dependency paths.
+no-crash = [
+    "config/no-crash",
+    "emulate/no-crash",
+    "memory/no-crash",
+    "npt/no-crash",
+    "partition/no-crash",
+]
+
+[lints]
+workspace = true

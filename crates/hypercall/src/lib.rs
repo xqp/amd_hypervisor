@@ -54,6 +54,7 @@ mod apic;
 mod dump;
 mod issue;
 mod kprobe;
+mod log_dump;
 mod machine;
 mod memory;
 mod nested;
@@ -76,11 +77,12 @@ pub use crate::{
     },
     dump::{Dump, DumpHeader, UNKNOWN},
     issue::{
-        Answer, apic_dump, issue, kprobe_clear, kprobe_dump, kprobe_install, machine_dump,
-        nested_dump, ntos_dump, ntos_initialize, ntos_track, ntos_untrack, stop, vtpm_dump,
-        xhci_dump, xhci_enumerate, xhci_inject,
+        Answer, apic_dump, issue, kprobe_clear, kprobe_dump, kprobe_install, log_dump,
+        machine_dump, nested_dump, ntos_dump, ntos_initialize, ntos_track, ntos_untrack, stop,
+        vtpm_dump, xhci_dump, xhci_enumerate, xhci_inject,
     },
     kprobe::{KPROBE_SLOTS, KprobeDump, KprobeInstall, KprobeKind, KprobePresent, KprobeSlot},
+    log_dump::{LOG_DUMP_BYTES, LogDump, LogPresent},
     machine::{
         ClockSource, Exits, Hypercalls, MACHINE_CODES, MachineDump, MachinePresent, Memory,
         NestedExits, SPARSE_CODES, SparseCount, Time, TimeFlags,
@@ -284,6 +286,10 @@ impl Command {
     /// caller's [`KprobeDump`] buffer.
     pub const KPROBE_DUMP: Self = Self(21);
 
+    /// Snapshots the hypervisor's in-memory log ring buffer into the caller's
+    /// [`LogDump`] buffer.
+    pub const LOG_DUMP: Self = Self(22);
+
     /// The command a code names, or `None` for one this interface does not
     /// define.
     #[must_use]
@@ -311,6 +317,7 @@ impl Command {
             code if code == Self::KPROBE_INSTALL.0 => Some(Self::KPROBE_INSTALL),
             code if code == Self::KPROBE_CLEAR.0 => Some(Self::KPROBE_CLEAR),
             code if code == Self::KPROBE_DUMP.0 => Some(Self::KPROBE_DUMP),
+            code if code == Self::LOG_DUMP.0 => Some(Self::LOG_DUMP),
             _ => None,
         }
     }
@@ -387,6 +394,7 @@ impl Command {
             Self::KPROBE_INSTALL | Self::KPROBE_CLEAR | Self::KPROBE_DUMP => {
                 size_of::<KprobeDump>() as u64
             }
+            Self::LOG_DUMP => size_of::<LogDump>() as u64,
             Self::READ_GPA
             | Self::WRITE_GPA
             | Self::READ_GVA
@@ -1002,7 +1010,7 @@ mod tests {
 
     #[test]
     fn a_code_this_interface_does_not_have_is_refused() {
-        let first_unknown = Command::KPROBE_DUMP.code() + 1;
+        let first_unknown = Command::LOG_DUMP.code() + 1;
         for code in [0, first_unknown, u16::MAX] {
             assert_eq!(
                 decode(word(SELECTOR, VERSION, code), buffer(0x1_0000, u64::MAX)),

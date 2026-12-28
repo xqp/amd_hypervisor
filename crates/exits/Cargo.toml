@@ -44,6 +44,7 @@ ntos = { workspace = true }
 # Taking the storage and network controllers over at the moment firmware's
 # services end, which is what this crate's notification of that moment
 # exists to sequence.
+nvidia = { workspace = true }
 nvme = { workspace = true }
 ethernet = { workspace = true }
 npt = { workspace = true }
@@ -61,6 +62,7 @@ portal = { workspace = true }
 # only way to find out whether such a register exists is to attempt it.
 probe = { workspace = true }
 processor = { workspace = true }
+serial = { workspace = true }
 svm = { workspace = true }
 thiserror = { workspace = true }
 vcpu = { workspace = true }
@@ -104,6 +106,7 @@ no-crash = [
     "nested/no-crash",
     "npt/no-crash",
     "ntos/no-crash",
+    "nvidia/no-crash",
     "nvme/no-crash",
     "partition/no-crash",
     "pmu/no-crash",

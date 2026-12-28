@@ -78,6 +78,7 @@
 mod debugcon;
 #[cfg(feature = "efifb")]
 mod efifb;
+mod ring;
 mod uart;
 
 #[cfg(feature = "efifb")]
@@ -97,6 +98,7 @@ use x86_64::instructions::interrupts;
 
 #[cfg(feature = "efifb")]
 use crate::efifb::{Canvas, Cursor, Efifb};
+pub use crate::ring::{RING_BYTES, snapshot_log, with_snapshot};
 use crate::{debugcon::Debugcon, uart::Uart};
 
 /// Most verbose level that gets logged.
@@ -446,14 +448,24 @@ impl Log for SerialLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let Some(mut guard) = lock_output(interrupts::are_enabled()) else {
+        let uptime = Uptime::now();
+        let enabled = interrupts::are_enabled();
+        ring::record_fmt(
+            enabled,
+            format_args!(
+                "[{uptime}] [{} {}] {}\n",
+                record.level(),
+                record.target(),
+                record.args()
+            ),
+        );
+        let Some(mut guard) = lock_output(enabled) else {
             return;
         };
         if let Some(output) = guard.as_mut() {
             let _ = writeln!(
                 output,
-                "[{}] [{} {}] {}",
-                Uptime::now(),
+                "[{uptime}] [{} {}] {}",
                 record.level(),
                 record.target(),
                 record.args()

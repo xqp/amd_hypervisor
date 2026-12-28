@@ -1,0 +1,12 @@
+[package]
+name = "hv-log"
+description = "Dumps the pulzar hypervisor's in-memory log ring buffer to stdout or a file"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+hypercall = { workspace = true }
+
+[lints]
+workspace = true
