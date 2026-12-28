@@ -18,7 +18,10 @@ use crate::{
         self, LIBOS_MAX_REGION_ARGS, LIBOS_REGION_ARG_LEN, MSG_ELEMENT_HEADER_LEN,
         MsgElementHeader, QueueLocations,
     },
-    regs::{self, GSP_PAGE, PAGE},
+    regs::{
+        self, FUSE_OPT_LOT_CODE_0, FUSE_OPT_LOT_CODE_1, FUSE_OPT_WAFER_ID, FUSE_OPT_X_COORDINATE,
+        FUSE_OPT_Y_COORDINATE, FUSE_PAGE, GSP_PAGE, PAGE,
+    },
 };
 
 /// Maximum spin iterations while waiting for the GSP to post a
@@ -138,21 +141,32 @@ impl Controller {
         })))
     }
 
-    /// The 4 KiB BAR0 page this driver traps writes on, covering both the GSP
-    /// Falcon mailbox registers and the GSP queue doorbell register.
-    pub(crate) fn regions(controller: &'static Self) -> [Region; 1] {
-        [Region {
-            gpa: controller.bar0 + GSP_PAGE,
-            bytes: PAGE,
-            trap: Some(Trap::Writes),
-            device: Box::new(GspPage(controller)),
-        }]
+    /// The two 4 KiB BAR0 pages this driver traps:
+    /// - `GSP_PAGE` (`0x110000`, write-trapped) for GSP-RM mailbox and doorbell
+    ///   interposition.
+    /// - `FUSE_PAGE` (`0x820000`, read/write-trapped) for CPU-RM ECID fuse
+    ///   spoofing.
+    pub(crate) fn regions(controller: &'static Self) -> [Region; 2] {
+        [
+            Region {
+                gpa: controller.bar0 + GSP_PAGE,
+                bytes: PAGE,
+                trap: Some(Trap::Writes),
+                device: Box::new(GspPage(controller)),
+            },
+            Region {
+                gpa: controller.bar0 + FUSE_PAGE,
+                bytes: PAGE,
+                trap: Some(Trap::Everything),
+                device: Box::new(FusePage),
+            },
+        ]
     }
 
     /// Logs the adopted GPU's BAR0 location and size.
     pub(crate) fn describe(&self) {
         info!(
-            "nvidia: GPU at BAR0 {:#x}, {:#x} bytes (GSP RPC UUID interposition active)",
+            "nvidia: GPU at BAR0 {:#x}, {:#x} bytes (GSP RPC + FUSE ECID UUID interposition active)",
             self.bar0.as_u64(),
             self.extent
         );
@@ -383,5 +397,149 @@ impl Device for GspPage {
         self.0
             .page_write(access.offset(), access.width(), access.value().as_u64());
         Commit::Discard
+    }
+}
+
+/// BAR0 `NV_FUSE` page (`0x820000`), exposed as an `emulate::Device` to spoof
+/// ECID fuse registers read by CPU-RM drivers when deriving the GPU UUID.
+struct FusePage;
+
+impl FusePage {
+    /// Returns the valid data-bit mask for an ECID fuse register offset within
+    /// [`FUSE_PAGE`], or `None` for any non-ECID register.
+    const fn ecid_mask(offset: u64) -> Option<u32> {
+        match offset {
+            FUSE_OPT_LOT_CODE_0 => Some(0xffff_ffff),
+            FUSE_OPT_LOT_CODE_1 => Some(0x0fff_ffff),
+            FUSE_OPT_WAFER_ID => Some(0x0000_003f),
+            FUSE_OPT_X_COORDINATE | FUSE_OPT_Y_COORDINATE => Some(0x0000_01ff),
+            _ => None,
+        }
+    }
+
+    /// Deterministically transforms a 32-bit ECID fuse value using
+    /// [`config::serial_seed`], modifying only the bits in `mask`.
+    fn spoof_ecid(offset: u64, raw: u32, mask: u32) -> u32 {
+        Self::spoof_ecid_with_seed(offset, raw, mask, &config::serial_seed())
+    }
+
+    /// Deterministically transforms a 32-bit ECID fuse value using `seed`,
+    /// modifying only the bits in `mask`.
+    fn spoof_ecid_with_seed(offset: u64, raw: u32, mask: u32, seed: &spoof::Seed) -> u32 {
+        let mut input = [0u8; 12];
+        input[..8].copy_from_slice(&offset.to_le_bytes());
+        input[8..12].copy_from_slice(&raw.to_le_bytes());
+        let derived = spoof::bytes(&input, seed);
+        let replacement = u32::from_le_bytes([derived[0], derived[1], derived[2], derived[3]]);
+        (raw & !mask) | (replacement & mask)
+    }
+}
+
+impl Device for FusePage {
+    fn capability(&self) -> Capability {
+        Capability::scalar()
+    }
+
+    fn hardware(&self) -> Hardware {
+        Hardware::Reached
+    }
+
+    fn read(&self, access: Read<'_>) -> Data {
+        let real = access
+            .hardware()
+            .unwrap_or_else(|| Data::from_u64(0, access.width()));
+        let offset = access.offset();
+        let Some(mask) = Self::ecid_mask(offset) else {
+            return real;
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "NV_FUSE ECID registers are 32-bit MMIO registers"
+        )]
+        let raw = real.as_u64() as u32;
+        let spoofed = Self::spoof_ecid(offset, raw, mask);
+        info!("nvidia: fuse {offset:#05x} read {raw:#010x} -> {spoofed:#010x}");
+        Data::from_u64(u64::from(spoofed), access.width())
+    }
+
+    fn write(&self, _access: Write<'_>) -> Commit {
+        Commit::Hardware
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use spoof::Seed;
+
+    use super::*;
+
+    #[test]
+    fn gsp_and_fuse_pages_do_not_collide() {
+        assert_ne!(GSP_PAGE, FUSE_PAGE);
+        assert_eq!(regs::PGSP_FALCON_MAILBOX0 & !(PAGE - 1), GSP_PAGE);
+        assert_eq!(regs::PGSP_FALCON_MAILBOX1 & !(PAGE - 1), GSP_PAGE);
+        assert_eq!(regs::PGSP_QUEUE_HEAD & !(PAGE - 1), GSP_PAGE);
+        assert!(GSP_PAGE + PAGE <= regs::MIN_BAR0_EXTENT);
+        assert!(FUSE_PAGE + PAGE <= regs::MIN_BAR0_EXTENT);
+    }
+
+    #[test]
+    fn ecid_mask_matches_only_ecid_registers() {
+        assert_eq!(FusePage::ecid_mask(FUSE_OPT_LOT_CODE_0), Some(0xffff_ffff));
+        assert_eq!(FusePage::ecid_mask(FUSE_OPT_LOT_CODE_1), Some(0x0fff_ffff));
+        assert_eq!(FusePage::ecid_mask(FUSE_OPT_WAFER_ID), Some(0x0000_003f));
+        assert_eq!(
+            FusePage::ecid_mask(FUSE_OPT_X_COORDINATE),
+            Some(0x0000_01ff)
+        );
+        assert_eq!(
+            FusePage::ecid_mask(FUSE_OPT_Y_COORDINATE),
+            Some(0x0000_01ff)
+        );
+        assert_eq!(FusePage::ecid_mask(0x000), None);
+        assert_eq!(FusePage::ecid_mask(0x400), None);
+        assert_eq!(FusePage::ecid_mask(0x404), None);
+        assert_eq!(FusePage::ecid_mask(0x41c), None);
+    }
+
+    #[test]
+    fn spoof_ecid_preserves_reserved_bits_and_is_deterministic() {
+        let seed_a = Seed::new([0x11; 16]);
+        let seed_b = Seed::new([0x22; 16]);
+        let raw = 0xdead_beef;
+
+        for offset in [
+            FUSE_OPT_LOT_CODE_0,
+            FUSE_OPT_LOT_CODE_1,
+            FUSE_OPT_WAFER_ID,
+            FUSE_OPT_X_COORDINATE,
+            FUSE_OPT_Y_COORDINATE,
+        ] {
+            let mask = FusePage::ecid_mask(offset).unwrap();
+            let first = FusePage::spoof_ecid_with_seed(offset, raw, mask, &seed_a);
+            let second = FusePage::spoof_ecid_with_seed(offset, raw, mask, &seed_a);
+            let other_seed = FusePage::spoof_ecid_with_seed(offset, raw, mask, &seed_b);
+
+            assert_eq!(first, second, "spoofing must be deterministic");
+            assert_eq!(
+                first & !mask,
+                raw & !mask,
+                "reserved upper bits must be preserved"
+            );
+            assert_ne!(
+                first & mask,
+                other_seed & mask,
+                "different seeds must produce different ECID values"
+            );
+        }
+    }
+
+    #[test]
+    fn spoof_ecid_distinguishes_x_and_y_coordinates() {
+        let seed = Seed::new([0x42; 16]);
+        let mask = FusePage::ecid_mask(FUSE_OPT_X_COORDINATE).unwrap();
+        let x = FusePage::spoof_ecid_with_seed(FUSE_OPT_X_COORDINATE, 0x15, mask, &seed);
+        let y = FusePage::spoof_ecid_with_seed(FUSE_OPT_Y_COORDINATE, 0x15, mask, &seed);
+        assert_ne!(x, y);
     }
 }

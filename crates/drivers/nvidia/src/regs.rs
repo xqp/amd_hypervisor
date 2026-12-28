@@ -26,5 +26,25 @@ pub(crate) const GSP_PAGE: u64 = PGSP_FALCON_MAILBOX0 & !(PAGE - 1);
 /// doorbell register.
 pub(crate) const PGSP_QUEUE_HEAD: u64 = 0x0011_0c00;
 
-/// Minimum BAR0 extent required to cover the GSP register page.
-pub(crate) const MIN_BAR0_EXTENT: u64 = GSP_PAGE + PAGE;
+/// Page-aligned base of the `NV_FUSE` register block in BAR0 on Turing,
+/// Ampere, and Ada Lovelace GPUs (`0x0082_0000..0x0082_1000`).
+pub(crate) const FUSE_PAGE: u64 = 0x0082_0000;
+
+/// `NV_FUSE_OPT_LOT_CODE_0` offset within [`FUSE_PAGE`] (`0x0082_0408`).
+pub(crate) const FUSE_OPT_LOT_CODE_0: u64 = 0x408;
+
+/// `NV_FUSE_OPT_LOT_CODE_1` offset within [`FUSE_PAGE`] (`0x0082_040c`).
+pub(crate) const FUSE_OPT_LOT_CODE_1: u64 = 0x40c;
+
+/// `NV_FUSE_OPT_WAFER_ID` offset within [`FUSE_PAGE`] (`0x0082_0410`).
+pub(crate) const FUSE_OPT_WAFER_ID: u64 = 0x410;
+
+/// `NV_FUSE_OPT_X_COORDINATE` offset within [`FUSE_PAGE`] (`0x0082_0414`).
+pub(crate) const FUSE_OPT_X_COORDINATE: u64 = 0x414;
+
+/// `NV_FUSE_OPT_Y_COORDINATE` offset within [`FUSE_PAGE`] (`0x0082_0418`).
+pub(crate) const FUSE_OPT_Y_COORDINATE: u64 = 0x418;
+
+/// Minimum BAR0 extent required to cover both the GSP register page and the
+/// `NV_FUSE` page.
+pub(crate) const MIN_BAR0_EXTENT: u64 = FUSE_PAGE + PAGE;
