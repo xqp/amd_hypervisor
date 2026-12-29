@@ -23,6 +23,7 @@ members = [
     "crates/hypercall",
     "crates/idle",
     "crates/inject",
+    "crates/iommu",
     "crates/ipi",
     "crates/kprobe",
     "crates/memory",
@@ -139,6 +140,8 @@ hypercall = { path = "crates/hypercall" }
 # its firmware describes them, and the waits that enter them.
 idle = { path = "crates/idle" }
 inject = { path = "crates/inject" }
+# AMD-Vi IOVA-to-GPA translation, shared by the DMA-reading drivers.
+iommu = { path = "crates/iommu" }
 ipi = { path = "crates/ipi" }
 kprobe = { path = "crates/kprobe" }
 memory = { path = "crates/memory" }

@@ -8,6 +8,9 @@ publish.workspace = true
 [dependencies]
 config = { workspace = true }
 emulate = { workspace = true }
+# Translating the FBQ buffer pointer the PMU hands over, which is a device IOVA
+# when the AMD IOMMU is in translated mode, back to a guest physical address.
+iommu = { workspace = true }
 log = { workspace = true }
 memory = { workspace = true }
 npt = { workspace = true }
@@ -24,6 +27,7 @@ x86_64 = { workspace = true }
 no-crash = [
     "config/no-crash",
     "emulate/no-crash",
+    "iommu/no-crash",
     "memory/no-crash",
     "npt/no-crash",
     "partition/no-crash",

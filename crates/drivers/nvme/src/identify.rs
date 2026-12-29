@@ -22,12 +22,13 @@ use core::{
     ops::Range,
 };
 
+use iommu::Translator;
 use log::{info, warn};
 use memory::{MemoryError, Physical, Written};
 use spoof::Seed;
 use x86_64::PhysAddr;
 
-use crate::{iommu::Translator, regs::PAGE};
+use crate::regs::PAGE;
 
 /// Where the controller's serial number is in its identify response, and how
 /// long it is.

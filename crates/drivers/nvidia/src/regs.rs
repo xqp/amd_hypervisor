@@ -26,24 +26,72 @@ pub(crate) const GSP_PAGE: u64 = PGSP_FALCON_MAILBOX0 & !(PAGE - 1);
 /// doorbell register.
 pub(crate) const PGSP_QUEUE_HEAD: u64 = 0x0011_0c00;
 
+/// `NV_PMC_BOOT_0` offset in BAR0 (legacy chip identification register).
+pub(crate) const PMC_BOOT_0: u64 = 0x0000_0000;
+
+/// `NV_PMC_BOOT_42` offset in BAR0 (modern chip ID: arch + impl in bits 28:20).
+pub(crate) const PMC_BOOT_42: u64 = 0x0000_0a00;
+
+/// Page-aligned base of the PMU (`NV_PPWR` / `NV_PMU`) Falcon register block in
+/// BAR0 (`0x0010_a000..0x0010_b000`).
+///
+/// On consumer Ada Lovelace under Windows (`nvlddmkm.sys`, CPU-RM) the on-die
+/// PMU firmware computes the 16-byte SHA-1 GPU GID from silicon fuses and
+/// delivers it to the host driver over a message queue (FBQ) signalled via
+/// doorbells on this page. This page is trapped only to *observe* that setup
+/// (capture-only instrumentation): its handler forwards every write to
+/// hardware and logs a bounded prefix of the register-write sequence so the
+/// FBQ buffer base can be located. It performs no memory scanning, because the
+/// PMU rings these doorbells continuously and any per-ring work hangs boot.
+pub(crate) const PMU_PAGE: u64 = 0x0010_a000;
+
+/// `NV_PPWR_FALCON` command/queue doorbell observed active at driver start
+/// (`0x0010_a4cc`).
+pub(crate) const PMU_QUEUE_DOORBELL: u64 = 0x0010_a4cc;
+
+/// `NV_PPWR_FALCON` secondary doorbell observed active at driver start
+/// (`0x0010_a800`).
+pub(crate) const PMU_SECOND_DOORBELL: u64 = 0x0010_a800;
+
+/// The real 16-byte SHA-1 GPU GID of the bring-up card (RTX 4070 Ti SUPER,
+/// `GPU-c965b153-1004-952c-86ab-a703e88920de`), used purely as a *locator*
+/// pattern to find the PMU-computed GID inside the FBQ DMA buffer.
+///
+/// Deliberately card-specific: this run proves whether the GID is observable
+/// in guest-reachable (SYSMEM) queue memory at all, and where. Once the hit
+/// offset is known, a structural parse can replace the locator. The
+/// replacement value is always derived deterministically from
+/// [`config::serial_seed`], so the locator only decides *where* to write.
+pub(crate) const KNOWN_GPU_GID: [u8; 16] = [
+    0xc9, 0x65, 0xb1, 0x53, 0x10, 0x04, 0x95, 0x2c, 0x86, 0xab, 0xa7, 0x03, 0xe8, 0x89, 0x20, 0xde,
+];
+
 /// Page-aligned base of the `NV_FUSE` register block in BAR0 on Turing,
 /// Ampere, and Ada Lovelace GPUs (`0x0082_0000..0x0082_1000`).
 pub(crate) const FUSE_PAGE: u64 = 0x0082_0000;
 
-/// `NV_FUSE_OPT_LOT_CODE_0` offset within [`FUSE_PAGE`] (`0x0082_0408`).
-pub(crate) const FUSE_OPT_LOT_CODE_0: u64 = 0x408;
+/// `NV_FUSE_OPT_LOT_CODE_0` offset within [`FUSE_PAGE`] (`0x0082_0264`).
+pub(crate) const FUSE_OPT_LOT_CODE_0: u64 = 0x264;
 
-/// `NV_FUSE_OPT_LOT_CODE_1` offset within [`FUSE_PAGE`] (`0x0082_040c`).
-pub(crate) const FUSE_OPT_LOT_CODE_1: u64 = 0x40c;
+/// `NV_FUSE_OPT_LOT_CODE_1` offset within [`FUSE_PAGE`] (`0x0082_0268`).
+pub(crate) const FUSE_OPT_LOT_CODE_1: u64 = 0x268;
 
-/// `NV_FUSE_OPT_WAFER_ID` offset within [`FUSE_PAGE`] (`0x0082_0410`).
-pub(crate) const FUSE_OPT_WAFER_ID: u64 = 0x410;
+/// `NV_FUSE_OPT_WAFER_ID` offset within [`FUSE_PAGE`] (`0x0082_026c`).
+pub(crate) const FUSE_OPT_WAFER_ID: u64 = 0x26c;
 
-/// `NV_FUSE_OPT_X_COORDINATE` offset within [`FUSE_PAGE`] (`0x0082_0414`).
-pub(crate) const FUSE_OPT_X_COORDINATE: u64 = 0x414;
+/// `NV_FUSE_OPT_X_COORDINATE` offset within [`FUSE_PAGE`] (`0x0082_0270`).
+pub(crate) const FUSE_OPT_X_COORDINATE: u64 = 0x270;
 
-/// `NV_FUSE_OPT_Y_COORDINATE` offset within [`FUSE_PAGE`] (`0x0082_0418`).
-pub(crate) const FUSE_OPT_Y_COORDINATE: u64 = 0x418;
+/// `NV_FUSE_OPT_Y_COORDINATE` offset within [`FUSE_PAGE`] (`0x0082_0274`).
+pub(crate) const FUSE_OPT_Y_COORDINATE: u64 = 0x274;
+
+/// `NV_FUSE_OPT_PDI_0` offset within [`FUSE_PAGE`] (`0x0082_0344`, low 32 bits
+/// of the 64-bit Per-Device Identifier used to derive the GPU UUID).
+pub(crate) const FUSE_OPT_PDI_0: u64 = 0x344;
+
+/// `NV_FUSE_OPT_PDI_1` offset within [`FUSE_PAGE`] (`0x0082_0348`, high 32 bits
+/// of the 64-bit Per-Device Identifier used to derive the GPU UUID).
+pub(crate) const FUSE_OPT_PDI_1: u64 = 0x348;
 
 /// Minimum BAR0 extent required to cover both the GSP register page and the
 /// `NV_FUSE` page.

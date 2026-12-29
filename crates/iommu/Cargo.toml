@@ -1,0 +1,25 @@
+[package]
+name = "iommu"
+description = "AMD-Vi IOVA-to-GPA translation, shared by the drivers that read or patch a buffer a PCI device wrote by DMA"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+log = { workspace = true }
+# Reaching the device table and I/O page tables, which are guest memory
+# addressed physically.
+memory = { workspace = true }
+# Mapping the IOMMU's MMIO register page.
+paging = { workspace = true }
+# Walking configuration space for the IOMMU capability and computing the
+# requester id that indexes the device table.
+pci = { workspace = true }
+x86_64 = { workspace = true }
+
+[features]
+# Keeps feature-gated runtime types identical across dependency paths.
+no-crash = ["memory/no-crash"]
+
+[lints]
+workspace = true

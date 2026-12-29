@@ -17,6 +17,18 @@
 //! Reads never trap, and non-`GET_GID_INFO` doorbell writes are forwarded on a
 //! fast path with no waiting and no allocation. Every unexpected condition
 //! fails open with a warning so the guest always boots.
+//!
+//! # PMU capture-only instrumentation (CPU-RM)
+//!
+//! Consumer Ada Lovelace under Windows uses CPU-RM, where the GSP queue path
+//! never fires and the GPU GID is instead computed on-die by the PMU and
+//! delivered to the driver over a message queue (FBQ) by DMA. To locate that
+//! buffer without modifying the guest, the PMU register page (`0x10a000`) is
+//! write-trapped purely to observe: every write is forwarded to hardware
+//! unchanged and a bounded prefix of the register-write sequence is logged.
+//! Nothing is scanned or patched here — the PMU rings its doorbells
+//! continuously, so once the small log budget is spent the write path reduces
+//! to a forward plus one atomic load.
 
 #![no_std]
 
@@ -62,11 +74,22 @@ pub fn adopt(partition: &'static Partition) -> Result<(), NvidiaError> {
     let (controllers, owed) = paging::with(|space| {
         let mut controllers = Vec::new();
         let mut owed = Change::None;
+        let mut iommu_cache: Option<(pci::Segment, Option<&'static iommu::Iommu>)> = None;
         for function in topology.functions().iter().filter(|function| {
             function.vendor() == regs::VENDOR_NVIDIA
                 && function.class().base() == regs::CLASS_DISPLAY
         }) {
-            let controller = match Controller::take(partition, space, function) {
+            let segment = function.address().segment();
+            let unit = match iommu_cache {
+                Some((cached, found)) if cached == segment => found,
+                _ => {
+                    let found = iommu::Iommu::discover(space, topology, segment);
+                    iommu_cache = Some((segment, found));
+                    found
+                }
+            };
+            let translator = iommu::Translator::new(unit, function.address());
+            let controller = match Controller::take(partition, space, function, translator) {
                 Ok(controller) => controller,
                 Err(error) => {
                     warn!("nvidia: {} was left alone: {error}", function.address());

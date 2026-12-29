@@ -28,6 +28,7 @@ use alloc::boxed::Box;
 use core::hint::spin_loop;
 
 use emulate::{Capability, Commit, Data, Device, Hardware, Read, Region, Trap, Width, Write};
+use iommu::Translator;
 use log::{info, warn};
 use paging::{AddressSpace, CacheType, Mapping, Protection};
 use partition::Partition;
@@ -39,7 +40,6 @@ use crate::{
     NvmeError,
     command::{self, Identified},
     identify,
-    iommu::Translator,
     regs::{self, Aqa, Cap, Cc, PAGE},
 };
 

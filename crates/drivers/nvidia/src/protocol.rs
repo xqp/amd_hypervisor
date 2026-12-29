@@ -268,6 +268,59 @@ pub fn spoof_get_gid_info_reply(element: &mut [u8], seed: &Seed) -> bool {
     true
 }
 
+/// Scans `haystack` for the 16-byte GPU GID `needle` in both its natural and
+/// byte-reversed orders, replacing every occurrence in place with a
+/// deterministic spoof derived from `seed`. Returns how many were replaced.
+///
+/// On CPU-RM (consumer Ada under Windows) the PMU writes the computed GID into
+/// its FBQ buffer as a raw 16-byte array, but whether it is stored most- or
+/// least-significant-byte first is not yet known, so both orders are matched.
+/// A natural-order hit is replaced with the spoof of `needle`; a reversed hit
+/// with the byte-reverse of that same spoof, so the logical UUID the guest
+/// ultimately reads is identical whichever order the PMU used.
+///
+/// This is the DMA-buffer counterpart of [`spoof_get_gid_info_reply`]: the GSP
+/// path knows the reply's structure and patches a typed field, whereas here
+/// the FBQ element layout is still unknown, so a known-value search locates the
+/// GID until the layout is reverse-engineered.
+#[must_use]
+pub fn find_and_spoof_gid(
+    haystack: &mut [u8],
+    needle: &[u8; uuid::UUID_BYTES],
+    seed: &Seed,
+) -> usize {
+    if haystack.len() < uuid::UUID_BYTES {
+        return 0;
+    }
+
+    let spoofed = uuid::spoof_binary_uuid(needle, seed);
+
+    let mut reversed_needle = *needle;
+    reversed_needle.reverse();
+    let mut reversed_spoof = spoofed;
+    reversed_spoof.reverse();
+
+    let mut replacements = 0;
+    let mut index = 0;
+    // The last window of `UUID_BYTES` bytes starts here.
+    let last = haystack.len() - uuid::UUID_BYTES;
+    while index <= last {
+        let window = &mut haystack[index..index + uuid::UUID_BYTES];
+        if window == needle {
+            window.copy_from_slice(&spoofed);
+        } else if window == reversed_needle {
+            window.copy_from_slice(&reversed_spoof);
+        } else {
+            index += 1;
+            continue;
+        }
+        replacements += 1;
+        // Skip the bytes just written so a replacement is never rematched.
+        index += uuid::UUID_BYTES;
+    }
+    replacements
+}
+
 /// Queue physical addresses extracted from a `libos_init_args` table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueLocations {
@@ -468,5 +521,62 @@ mod tests {
         assert_eq!(loc.cmdq_size, 0x2_0000);
         assert_eq!(loc.msgq_phys, 0x1_0002_0000);
         assert_eq!(loc.msgq_size, 0x2_0000);
+    }
+
+    const GID_NEEDLE: [u8; uuid::UUID_BYTES] = [
+        0xc9, 0x65, 0xb1, 0x53, 0x10, 0x04, 0x95, 0x2c, 0x86, 0xab, 0xa7, 0x03, 0xe8, 0x89, 0x20,
+        0xde,
+    ];
+
+    #[test]
+    fn find_and_spoof_gid_replaces_natural_order() {
+        let mut buf = vec![0xa5u8; 64];
+        buf[20..36].copy_from_slice(&GID_NEEDLE);
+
+        assert_eq!(find_and_spoof_gid(&mut buf, &GID_NEEDLE, &TEST_SEED), 1);
+
+        let expected = uuid::spoof_binary_uuid(&GID_NEEDLE, &TEST_SEED);
+        assert_eq!(&buf[20..36], &expected);
+        assert!(buf[..20].iter().all(|&b| b == 0xa5));
+        assert!(buf[36..].iter().all(|&b| b == 0xa5));
+    }
+
+    #[test]
+    fn find_and_spoof_gid_replaces_reversed_order() {
+        let mut reversed = GID_NEEDLE;
+        reversed.reverse();
+        let mut buf = vec![0u8; 48];
+        buf[8..24].copy_from_slice(&reversed);
+
+        assert_eq!(find_and_spoof_gid(&mut buf, &GID_NEEDLE, &TEST_SEED), 1);
+
+        // A reversed hit must decode to the same logical spoof as a natural hit.
+        let mut patched = [0u8; uuid::UUID_BYTES];
+        patched.copy_from_slice(&buf[8..24]);
+        patched.reverse();
+        assert_eq!(patched, uuid::spoof_binary_uuid(&GID_NEEDLE, &TEST_SEED));
+    }
+
+    #[test]
+    fn find_and_spoof_gid_handles_multiple_occurrences() {
+        let mut buf = vec![0u8; 3 * uuid::UUID_BYTES];
+        buf[0..16].copy_from_slice(&GID_NEEDLE);
+        buf[32..48].copy_from_slice(&GID_NEEDLE);
+
+        assert_eq!(find_and_spoof_gid(&mut buf, &GID_NEEDLE, &TEST_SEED), 2);
+
+        let expected = uuid::spoof_binary_uuid(&GID_NEEDLE, &TEST_SEED);
+        assert_eq!(&buf[0..16], &expected);
+        assert_eq!(&buf[32..48], &expected);
+    }
+
+    #[test]
+    fn find_and_spoof_gid_ignores_absent_and_short_buffers() {
+        let mut absent = vec![0x11u8; 64];
+        assert_eq!(find_and_spoof_gid(&mut absent, &GID_NEEDLE, &TEST_SEED), 0);
+        assert!(absent.iter().all(|&b| b == 0x11));
+
+        let mut short = GID_NEEDLE[..8].to_vec();
+        assert_eq!(find_and_spoof_gid(&mut short, &GID_NEEDLE, &TEST_SEED), 0);
     }
 }

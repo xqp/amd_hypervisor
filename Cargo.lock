@@ -973,6 +973,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "iommu"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "memory",
+ "paging",
+ "pci",
+ "x86_64",
+]
+
+[[package]]
 name = "ipi"
 version = "0.1.0"
 dependencies = [
@@ -1277,6 +1288,7 @@ version = "0.1.0"
 dependencies = [
  "config",
  "emulate",
+ "iommu",
  "log",
  "memory",
  "npt",
@@ -1296,6 +1308,7 @@ dependencies = [
  "bitfield-struct",
  "config",
  "emulate",
+ "iommu",
  "log",
  "memory",
  "npt",

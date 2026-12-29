@@ -98,7 +98,6 @@ extern crate alloc;
 mod command;
 mod controller;
 mod identify;
-mod iommu;
 mod regs;
 
 use alloc::vec::Vec;

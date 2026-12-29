@@ -15,6 +15,9 @@ config = { workspace = true }
 # The device contract this driver implements and the regions it registers
 # through.
 emulate = { workspace = true }
+# Translating the device-visible IOVAs in the admin queues and PRPs back to
+# guest physical addresses when the AMD IOMMU is in translated mode.
+iommu = { workspace = true }
 log = { workspace = true }
 # Reaching the guest's queues and identify buffers, which are the guest's
 # memory addressed physically.
@@ -38,7 +41,7 @@ x86_64 = { workspace = true }
 
 [features]
 # Keeps feature-gated runtime types identical across dependency paths.
-no-crash = ["config/no-crash", "emulate/no-crash", "memory/no-crash", "npt/no-crash", "partition/no-crash"]
+no-crash = ["config/no-crash", "emulate/no-crash", "iommu/no-crash", "memory/no-crash", "npt/no-crash", "partition/no-crash"]
 
 [lints]
 workspace = true

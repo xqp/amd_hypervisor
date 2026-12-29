@@ -1,15 +1,18 @@
-//! AMD-Vi (`IOMMU`) IOVA-to-GPA translation for `NVMe` admin queues and
-//! identify buffers.
+#![no_std]
+//! AMD-Vi (`IOMMU`) IOVA-to-GPA translation for device DMA.
 //!
-//! When an operating system enables the AMD IOMMU in translated mode (Linux's
-//! default `AMD-Vi` domain), the addresses written into `ASQ`, `ACQ`, `PRP1`,
-//! and `PRP2` are device-visible IOVAs rather than guest physical addresses.
-//! Reaching those buffers from the hypervisor requires resolving each IOVA
-//! through the IOMMU's live device table and v1 I/O page tables.
+//! Shared by the drivers that must read or patch a buffer a PCI device wrote by
+//! DMA: when an operating system enables the AMD IOMMU in translated mode, the
+//! address the device was handed — an `NVMe` queue pointer, a GPU firmware
+//! buffer pointer — is a device-visible IOVA, not a guest physical address.
+//! Reaching that buffer from the hypervisor requires resolving the IOVA through
+//! the IOMMU's live device table and v1 I/O page tables.
 //!
 //! When no AMD IOMMU is present, when `IommuEn` is clear, or when the device's
 //! table entry selects passthrough (`Mode = 0`), every address passes through
 //! unchanged as a guest physical address.
+
+extern crate alloc;
 
 use alloc::boxed::Box;
 
@@ -19,7 +22,8 @@ use paging::{AddressSpace, CacheType, Mapping, Protection};
 use pci::{Address, Function, Offset, Topology};
 use x86_64::PhysAddr;
 
-use crate::regs::PAGE;
+/// One 4 KiB page: the IOMMU device table's and I/O page tables' granularity.
+const PAGE: u64 = 4096;
 
 /// AMD's PCI vendor identifier.
 const AMD: u16 = 0x1022;
@@ -81,14 +85,14 @@ const NEXT_LEVEL_LARGE: u8 = 7;
 const MAX_CAP_STEPS: usize = 48;
 
 /// One mapped AMD-Vi IOMMU register page.
-pub(crate) struct Iommu {
+pub struct Iommu {
     /// Read-only uncached mapping of the first 4 KiB of the IOMMU MMIO block.
     mmio: Mapping,
 }
 
 /// Per-controller IOVA translator (zero-allocation, copyable handle).
 #[derive(Clone, Copy)]
-pub(crate) struct Translator {
+pub struct Translator {
     iommu: Option<&'static Iommu>,
     device_id: u16,
 }
@@ -97,7 +101,7 @@ impl Translator {
     /// A translator for `function`, backed by `iommu` if one exists on its
     /// segment.
     #[must_use]
-    pub(crate) const fn new(iommu: Option<&'static Iommu>, address: Address) -> Self {
+    pub const fn new(iommu: Option<&'static Iommu>, address: Address) -> Self {
         Self {
             iommu,
             device_id: device_id(address),
@@ -106,7 +110,7 @@ impl Translator {
 
     /// Resolves a device-visible `iova` into a guest physical address.
     #[must_use]
-    pub(crate) fn translate(self, physical: &Physical, iova: u64) -> Option<PhysAddr> {
+    pub fn translate(self, physical: &Physical, iova: u64) -> Option<PhysAddr> {
         match self.iommu {
             Some(iommu) => iommu.translate(physical, self.device_id, iova),
             None => PhysAddr::try_new(iova).ok(),
@@ -117,7 +121,7 @@ impl Translator {
 impl Iommu {
     /// Finds and maps the first AMD-Vi IOMMU on `segment`, if one is present
     /// and has a firmware-programmed MMIO base.
-    pub(crate) fn discover(
+    pub fn discover(
         space: &mut AddressSpace,
         topology: &Topology,
         segment: pci::Segment,
@@ -132,7 +136,7 @@ impl Iommu {
             }
             let Some(base) = mmio_base(function) else {
                 warn!(
-                    "nvme: AMD IOMMU {} has no programmed MMIO base",
+                    "iommu: AMD IOMMU {} has no programmed MMIO base",
                     function.address()
                 );
                 continue;
@@ -147,7 +151,7 @@ impl Iommu {
                 Ok(mapping) => mapping,
                 Err(error) => {
                     warn!(
-                        "nvme: AMD IOMMU {} at {:#x} could not be mapped: {error}",
+                        "iommu: AMD IOMMU {} at {:#x} could not be mapped: {error}",
                         function.address(),
                         base.as_u64()
                     );
@@ -155,7 +159,7 @@ impl Iommu {
                 }
             };
             info!(
-                "nvme: AMD IOMMU {} mapped at {:#x} for IOVA translation",
+                "iommu: AMD IOMMU {} mapped at {:#x} for IOVA translation",
                 function.address(),
                 base.as_u64()
             );
