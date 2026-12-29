@@ -124,6 +124,54 @@ NPT-Scan des Gast-RAM nach den auf Linux bestätigten Mustern (`c9 65 b1 53 …`
 
 ---
 
+### 7a. Linux-Validierung abgeschlossen
+
+Der Linux-Test mit dem passenden Open-Kernelmodul-Stack `595.112.13` hat Weg A
+end-to-end bestätigt:
+
+- `gpuConstruct_IMPL` kopiert zunächst die echte UUID in
+  `pGpu->gpuUuid.uuid[16]`:
+  `c9 65 b1 53 10 04 95 2c 86 ab a7 03 e8 89 20 de`.
+- Auf diesem Build lag das Feld bei `pGpu + 0x7cd` (der Offset ist nur für
+  diesen `OBJGPU`-Build verwertbar; die absolute Adresse änderte sich nach
+  jedem Boot).
+- `gpuGetGidInfo_IMPL` wurde wiederholt aufgerufen. Das Überschreiben des
+  Feldes mit
+  `de ad be ef 12 34 4a 78 8b 9c 01 23 45 67 89 ab`
+  änderte `nvidia-smi` zu
+  `GPU-deadbeef-1234-4a78-8b9c-0123456789ab`.
+- Mehrere spätere `nvidia-smi`-Abfragen lieferten weiterhin die Fake-UUID;
+  der Cache wurde dabei nicht mit der echten UUID überschrieben.
+
+Damit ist belegt, dass die 16 rohen UUID-Bytes im CPU-erreichbaren RM-Objekt
+liegen und ein Patch-at-rest bis zur öffentlichen GID-Antwort propagiert. Für
+Windows darf weder die absolute Adresse noch der Linux-`OBJGPU`-Offset
+übernommen werden. Der Scanner muss die 16 bekannten Rohbytes in NPT-backed
+Gast-RAM suchen und den Treffer im richtigen RM-Objekt patchen. Die ASCII-Form
+war in diesem Test eine erzeugte Antwort; im `gpuUuid.uuid`-Cache selbst wurde
+keine ASCII-Kopie nachgewiesen.
+
+### 7b. Verbraucher und materialisierte Kopien
+
+`pGpu->gpuUuid.uuid` ist der zentrale Cache, aber nicht jeder Verbraucher hält
+eine Referenz darauf. Die Open-RM-Quellen zeigen drei Fälle:
+
+- Direkte Leser wie `gpuGetGidInfo_IMPL`, das Journal, Compute-Policy und RUSD
+  lesen den Cache beim jeweiligen Aufruf. Ein Patch vor dem Aufruf propagiert
+  dort automatisch.
+- NVLink und P2P/Peer-Capabilities kopieren die 16 Bytes in eigene Strukturen
+  (`remoteEndInfo.devUuid`, `remoteGpuUuid` oder Antwortparameter). Ein später
+  Cache-Patch aktualisiert diese Kopien nicht rückwirkend.
+- Der NVLink-Pfad kann `gpuGetGidInfo` selbst auslösen, wenn der Cache noch
+  nicht initialisiert ist. Deshalb muss ein Windows-Patch vor dem ersten
+  relevanten Verbraucher erfolgen, oder bekannte Zielkopien müssen zusätzlich
+  berücksichtigt werden.
+
+Für die RTX 4070 Ti SUPER ist NVLink-Hardware nicht zu erwarten; die NVLink-
+Quellreferenzen sind daher vor allem ein Hinweis für die allgemeine RM-
+Struktur. Der Linux-Test beweist die zentrale Cache-Wirkung, nicht dass jede
+später materialisierte Nebenstruktur automatisch geändert wird.
+
 ## 8. Windows-Projekt: Stand & relevante Dateien
 
 - **Repo:** `C:\Users\patri\amd_hypervisor`, Branch `branch/gpu-sppofing`. **Viel uncommittet** (u. a. die saubere, funktionierende `crates/iommu`).
