@@ -208,6 +208,12 @@ pmu-passthrough = ["config/pmu-passthrough"]
 # guest's controllers, and every interrupt is delivered by this image.
 no-avic = ["config/no-avic"]
 
+# Leaves firmware's SecureBoot and SetupMode variable reads untouched: the
+# portal declines them so firmware answers with its own values. For firmware
+# whose variable cache is not writable RAM the one-byte shadow can detach, where
+# arming the read would disturb the guest's boot rather than spoof anything.
+no-variable-spoof = ["config/no-variable-spoof"]
+
 # Leaves the crash report out, for the image with nothing on the guest's path
 # but the guest: no entry or exit is recorded, no screen is taken over at a
 # stop, and a guest's triple fault resets the machine.

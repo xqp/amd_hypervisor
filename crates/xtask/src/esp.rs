@@ -71,6 +71,11 @@ pub fn stage(options: Options) -> Result<PathBuf> {
         build.arg("--release");
     }
     build.args(["--features", "hv-core/nested,hv-loader/nested"]);
+    // OVMF keeps its SecureBoot and SetupMode variable cache where the portal's
+    // one-byte shadow cannot detach it, and arming the read there breaks the
+    // guest's boot instead of spoofing anything. The shadow is a real-hardware
+    // facility, so it is compiled out of every QEMU image.
+    build.args(["--features", "hv-core/no-variable-spoof"]);
     if options.os == Guest::Windows {
         build.args(["--features", "hv-loader/windows-guest"]);
     } else if options.os == Guest::Cachyos {

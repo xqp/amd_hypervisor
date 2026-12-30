@@ -99,6 +99,15 @@ impl Variable {
         partition: &Partition,
     ) -> Result<bool, PartitionError> {
         self.phase = Phase::Finished;
+        // Where this image leaves firmware's variables alone, the read is
+        // declined without trapping anything: firmware answers it with its own
+        // value and the portal frees its page without ever calling
+        // `GetVariable`. Trapping the output page is what disturbs a guest whose
+        // firmware keeps its variable cache where the shadow cannot detach it,
+        // so declining before the trap is the whole point.
+        if !config::VARIABLE_SPOOF {
+            return Ok(false);
+        }
         match self.protect(vcpu, partition) {
             Ok(()) => {
                 self.phase = Phase::Running;

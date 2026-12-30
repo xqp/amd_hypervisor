@@ -292,6 +292,17 @@ pub const PMU: bool = !cfg!(feature = "pmu-passthrough");
 /// this hypervisor from the emulated controllers.
 pub const AVIC: bool = !cfg!(feature = "no-avic");
 
+/// Whether the portal shadows firmware's `SecureBoot` and `SetupMode` variable
+/// reads, so the guest sees `SecureBoot` as `1` and `SetupMode` as `0`.
+///
+/// On unless the image is built with the `no-variable-spoof` feature. Off, the
+/// portal's reads are declined and firmware answers them with its own values.
+/// It is turned off where firmware keeps its variable cache somewhere the
+/// one-byte shadow cannot detach — under OVMF the source is not ordinary
+/// writable guest RAM, and arming the trap there disturbs the guest's boot
+/// rather than spoofing anything.
+pub const VARIABLE_SPOOF: bool = !cfg!(feature = "no-variable-spoof");
+
 /// Whether a stop is reported: every processor records its guest's last
 /// entries and exits as it goes, and when the machine has to stop, the other
 /// processors are frozen and the report is drawn on whatever screen can be

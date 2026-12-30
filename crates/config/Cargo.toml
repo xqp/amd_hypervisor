@@ -115,6 +115,12 @@ pmu-passthrough = []
 # given the guest's controllers, and every interrupt exits to be delivered.
 no-avic = []
 
+# Leaves firmware's SecureBoot and SetupMode variable reads untouched, so the
+# guest sees firmware's own values. For firmware whose variable cache is not
+# ordinary writable RAM the one-byte shadow can detach, where arming the read
+# would disturb the boot rather than spoof anything.
+no-variable-spoof = []
+
 # Leaves the crash report out: no processor records its guest's entries and
 # exits, nothing freezes the machine or takes a screen over when it stops, and
 # a guest's triple fault resets the machine as it would with no hypervisor.
