@@ -26,6 +26,13 @@
     Group Policy shutdown script that saves the vTPM's NV memory to <stick>\pulzar.nv
     on every shutdown, so BitLocker's sealed key survives reboots. Requires an
     elevated PowerShell.
+
+.EXAMPLE
+    .\scripts\deploy-usb.ps1 -PciconfCapture
+    Builds with the pciconf-capture feature: the guest's legacy PCI config
+    accesses (ports 0xCF8/0xCFC) are logged by bus/device/function/offset in the
+    hypervisor log (read with hv-log) without being changed. Reconnaissance for
+    config-space spoofing; off in every other build.
 #>
 [CmdletBinding()]
 param(
@@ -40,6 +47,7 @@ param(
     [switch]$Overlay,
     [switch]$TrustedGuest,
     [switch]$PmuPassthrough,
+    [switch]$PciconfCapture,
     [switch]$WithTools,
     [switch]$ShutdownTask
 )
@@ -223,6 +231,7 @@ try {
     if ($Overlay)      { $features.Add('hv-core/overlay') }
     if ($TrustedGuest) { $features.Add('hv-core/trusted-guest') }
     if ($PmuPassthrough) { $features.Add('hv-core/pmu-passthrough') }
+    if ($PciconfCapture) { $features.Add('hv-core/pciconf-capture') }
 
     $profileDir = if ($DebugBuild) { 'debug' } else { 'release' }
     $cargoArgs = New-Object System.Collections.Generic.List[string]
