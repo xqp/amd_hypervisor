@@ -593,6 +593,7 @@ dependencies = [
  "partition",
  "pci",
  "spoof",
+ "subsys",
  "x86_64",
 ]
 
