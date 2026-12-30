@@ -43,18 +43,21 @@ impl Mailbox {
         })
     }
 
-    /// Asks the guest to power its TPM on, as a TPM just manufactured that
-    /// keeps its time by a counter of `ticks_per_second`, and answers the
-    /// request's sequence.
+    /// Asks the guest to power its TPM on, keeping its time by a counter of
+    /// `ticks_per_second`, and answers the request's sequence. With `restore`,
+    /// the TPM resumes from the block of NV memory the hypervisor has written
+    /// back; without it, the TPM is manufactured afresh.
     ///
     /// Made only while the guest is not running, as every request is.
-    pub(crate) fn init(&self, ticks_per_second: u64) -> u32 {
+    pub(crate) fn init(&self, ticks_per_second: u64, restore: bool) -> u32 {
         self.field::<AtomicU32, { mailbox::REQUEST }>()
             .store(request::INIT, Ordering::Relaxed);
         self.field::<AtomicU64, { mailbox::TICKS_PER_SECOND }>()
             .store(ticks_per_second, Ordering::Relaxed);
         self.field::<AtomicU32, { mailbox::INPUT_SIZE }>()
             .store(0, Ordering::Relaxed);
+        self.field::<AtomicU32, { mailbox::RESTORE }>()
+            .store(u32::from(restore), Ordering::Relaxed);
         self.post()
     }
 

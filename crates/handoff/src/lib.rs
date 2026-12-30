@@ -187,6 +187,19 @@ pub struct Handoff {
     /// hypervisor edits.
     pub smbios_entry: u64,
 
+    /// Physical base of the TPM's saved NV memory, read from `\pulzar.nv` on
+    /// the EFI system partition, or zero if there was no such file to read.
+    ///
+    /// The loader reads the file into a reserved run of pages and names it
+    /// here, for the TPM to resume from the state it holds instead of being
+    /// manufactured afresh. Only the image built with the TPM reads it.
+    pub nv_base: u64,
+
+    /// How many bytes of NV memory `nv_base` names: the length of `\pulzar.nv`,
+    /// or zero where there was none. The TPM resumes from it only when it is
+    /// the size the TPM's NV memory is.
+    pub nv_size: u64,
+
     /// The [`Switches`] this boot goes with, as their bits.
     ///
     /// Only those the image offered mean anything: it goes without whatever it
@@ -257,7 +270,7 @@ impl Handoff {
     pub const MAGIC: u64 = u64::from_le_bytes(*b"PULZARH1");
 
     /// Current protocol version.
-    pub const VERSION: u32 = 10;
+    pub const VERSION: u32 = 11;
 
     /// Validates `ptr` and borrows the handoff behind it.
     ///

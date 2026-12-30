@@ -33,28 +33,44 @@ void TpmPlatformConfigure(const TpmPlatformSources* sources)
 }
 
 //*** TpmPlatformPowerOn()
-// Powers the TPM on and starts it.
+// Powers the TPM on and starts it. If the hypervisor has marked the memory for
+// resuming — a saved block it carried across a power cycle, written back in —
+// the TPM takes its state up from that block, keeping the keys and the data it
+// sealed before; otherwise the memory is erased and a TPM is manufactured in it
+// afresh, as firmware would a TPM of its own.
 TpmPlatformStatus TpmPlatformPowerOn(void)
 {
     unsigned char  response[16];
     unsigned char* responseBuffer = response;
     uint32_t       responseSize   = sizeof(response);
+    // Whether to resume from the block the hypervisor wrote back rather than
+    // manufacture afresh. It is taken up once, here: a later power on resumes
+    // only if it too is marked, so a resume that fails falls back to a fresh
+    // manufacture when the hypervisor powers on again without marking it.
+    int            resuming       = PlatformNvRestoring();
     //
+    PlatformNvClearRestoring();
     // Manufacturing a TPM ignores a cryptography library that will not start,
     // so it is started here, where a processor it cannot run on is refused.
     if(BnSupportLibInit() == FALSE)
         return TPM_PLATFORM_NO_CRYPTOGRAPHY;
-    PlatformNvErase();
-    // A TPM is manufactured in memory that is enabled.
+    // A TPM manufactured afresh starts from an erased block; one resuming keeps
+    // the block it was handed.
+    if(!resuming)
+        PlatformNvErase();
+    // The TPM's memory is enabled whether it is manufactured in it or resumed
+    // from it.
     _plat__NVEnable(NULL, 0);
     PlatformClockReset();
     PlatformEntropyReset();
     s_powerLost = TRUE;
-    // A TPM that fails while it is manufactured or initialized is one that
-    // cannot be run.
+    // A TPM that fails while it is manufactured, resumed or initialized is one
+    // that cannot be run.
     if(PlatformSetJump(&PlatformFailure) != 0)
-        return TPM_PLATFORM_NOT_MANUFACTURED;
-    if(TPM_Manufacture(MANUF_FIRST_TIME) != MANUF_OK)
+        return resuming ? TPM_PLATFORM_NOT_INITIALIZED : TPM_PLATFORM_NOT_MANUFACTURED;
+    // A TPM resuming takes its state up from the block as _TPM_Init() reads it,
+    // and must not be manufactured, which would write a fresh block over it.
+    if(!resuming && TPM_Manufacture(MANUF_FIRST_TIME) != MANUF_OK)
         return TPM_PLATFORM_NOT_MANUFACTURED;
     _TPM_Init();
     if(g_inFailureMode)

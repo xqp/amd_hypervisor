@@ -79,7 +79,7 @@ pub use crate::{
     issue::{
         Answer, apic_dump, issue, kprobe_clear, kprobe_dump, kprobe_install, log_dump,
         machine_dump, nested_dump, ntos_dump, ntos_initialize, ntos_track, ntos_untrack, stop,
-        vtpm_dump, xhci_dump, xhci_enumerate, xhci_inject,
+        vtpm_dump, vtpm_nv_read, xhci_dump, xhci_enumerate, xhci_inject,
     },
     kprobe::{KPROBE_SLOTS, KprobeDump, KprobeInstall, KprobeKind, KprobePresent, KprobeSlot},
     log_dump::{LOG_DUMP_BYTES, LogDump, LogPresent},
@@ -102,8 +102,8 @@ pub use crate::{
     },
     vtpm::{
         ERROR_BYTES, EnclaveFlags, Generation, InterfaceFlags, Outcome, SLICE_ENDINGS, SLICE_KINDS,
-        Stage, VtpmCommands, VtpmDump, VtpmEnclave, VtpmInterface, VtpmPresent, VtpmSchedule,
-        VtpmTakeover,
+        Stage, VtpmCommands, VtpmDump, VtpmEnclave, VtpmInterface, VtpmNv, VtpmNvPresent,
+        VtpmPresent, VtpmSchedule, VtpmTakeover,
     },
     xhci::{
         AXES, AxisExtent, CONTROLLER_COUNTERS, COUNTER_NAMES, ControllerDump, ControllerPhase,
@@ -130,7 +130,7 @@ pub const SELECTOR: u32 = u32::from_be_bytes(*b"PULZ");
 /// one: the tool and the hypervisor are built together but need not be *run*
 /// together, and a mismatched pair must be refused at the call rather than
 /// misread afterwards.
-pub const VERSION: u16 = 15;
+pub const VERSION: u16 = 16;
 
 /// How the command word is divided.
 const CODE_BITS: u32 = u16::BITS;
@@ -149,6 +149,13 @@ const SELECTOR_SHIFT: u32 = u32::BITS;
 /// cheapest sanity check there is on an address the host is about to be pointed
 /// at.
 pub const ALIGNMENT: u64 = 8;
+
+/// How many bytes the TPM's NV memory is, which a [`VtpmNv`] carries whole.
+///
+/// The reference implementation's `NV_MEMORY_SIZE`. The `vtpm` crate holds its
+/// own NV memory to exactly this, so the two sides of [`Command::VTPM_NV_READ`]
+/// agree without either depending on the other.
+pub const VTPM_NV_BYTES: usize = 16384;
 
 /// Which command a guest is making.
 ///
@@ -290,6 +297,10 @@ impl Command {
     /// [`LogDump`] buffer.
     pub const LOG_DUMP: Self = Self(22);
 
+    /// Reads the TPM's NV memory out into the caller's [`VtpmNv`] buffer, for a
+    /// tool to save so the TPM resumes from it after a power cycle.
+    pub const VTPM_NV_READ: Self = Self(23);
+
     /// The command a code names, or `None` for one this interface does not
     /// define.
     #[must_use]
@@ -318,6 +329,7 @@ impl Command {
             code if code == Self::KPROBE_CLEAR.0 => Some(Self::KPROBE_CLEAR),
             code if code == Self::KPROBE_DUMP.0 => Some(Self::KPROBE_DUMP),
             code if code == Self::LOG_DUMP.0 => Some(Self::LOG_DUMP),
+            code if code == Self::VTPM_NV_READ.0 => Some(Self::VTPM_NV_READ),
             _ => None,
         }
     }
@@ -1010,7 +1022,7 @@ mod tests {
 
     #[test]
     fn a_code_this_interface_does_not_have_is_refused() {
-        let first_unknown = Command::LOG_DUMP.code() + 1;
+        let first_unknown = Command::VTPM_NV_READ.code() + 1;
         for code in [0, first_unknown, u16::MAX] {
             assert_eq!(
                 decode(word(SELECTOR, VERSION, code), buffer(0x1_0000, u64::MAX)),

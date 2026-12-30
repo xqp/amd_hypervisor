@@ -565,6 +565,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "disk-id"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "display"
 version = "0.1.0"
 dependencies = [
@@ -907,6 +916,26 @@ name = "hv-log"
 version = "0.1.0"
 dependencies = [
  "hypercall",
+]
+
+[[package]]
+name = "hwid-check"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "raw-cpuid",
+ "sha2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "hwid-set"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2016,6 +2045,13 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "object",
+]
+
+[[package]]
+name = "tpm-nv"
+version = "0.1.0"
+dependencies = [
+ "hypercall",
 ]
 
 [[package]]

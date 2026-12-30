@@ -26,7 +26,7 @@ use core::arch::asm;
 
 use crate::{
     ApicDump, Arguments, Command, Dump, InjectBlock, InjectResult, KprobeDump, KprobeInstall,
-    LogDump, MachineDump, NestedDump, NtosDump, NtosLayout, NtosTracking, Status, VtpmDump,
+    LogDump, MachineDump, NestedDump, NtosDump, NtosLayout, NtosTracking, Status, VtpmDump, VtpmNv,
     XhciDump, XhciList,
 };
 
@@ -76,6 +76,16 @@ pub fn machine_dump(into: &mut MachineDump) -> Answer {
 /// buffer holds a dump this build reads.
 pub fn vtpm_dump(into: &mut VtpmDump) -> Answer {
     copy_out(Command::VTPM_DUMP, into)
+}
+
+/// Asks for the TPM's NV memory, to save so the TPM resumes from it.
+///
+/// Safe for the reasons [`apic_dump`] is; [`Dump::validate`] is what says the
+/// buffer holds an answer this build reads, and its header's
+/// [`VtpmNvPresent::BLOCK`](crate::VtpmNvPresent) bit whether the block was
+/// read — it is not while the TPM is busy, and a reader asks again then.
+pub fn vtpm_nv_read(into: &mut VtpmNv) -> Answer {
+    copy_out(Command::VTPM_NV_READ, into)
 }
 
 /// Asks for the USB mice the hypervisor speaks for.

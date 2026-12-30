@@ -208,6 +208,13 @@ fn boot(
         wide(guest.handle.as_ptr() as usize)
     );
 
+    // Before the survey, so the reservation appears in the memory map the
+    // hypervisor builds its map of RAM from and never reclaims the bytes.
+    let nv = firmware::load_nv();
+    if let Some((base, size)) = nv {
+        info!("loader: the TPM's saved NV memory loaded at {base:#x}, {size:#x} bytes");
+    }
+
     let survey = survey_memory(chunk_base)?;
     let memory = survey.memory;
     info!(
@@ -264,6 +271,7 @@ fn boot(
         boot_wall,
         screen,
         switches: chosen.switches,
+        nv,
     };
     let handoff = publish(&space, inputs, firmware)?;
     // The guest starts at the portal's physical address under firmware's own
@@ -499,6 +507,9 @@ struct HandoffInputs {
     boot_wall: Option<Wall>,
     screen: handoff::Framebuffer,
     switches: Switches,
+    /// Where the TPM's saved NV memory was read to and how large, or nothing
+    /// where there was none to read.
+    nv: Option<(PhysAddr, u64)>,
 }
 
 /// Places the hypervisor image and its stack in the new address space.
@@ -673,7 +684,9 @@ fn publish(
         boot_wall,
         screen,
         switches,
+        nv,
     } = inputs;
+    let (nv_base, nv_size) = nv.map_or((0, 0), |(base, size)| (base.as_u64(), size));
     let chunk_base = reserved.chunk;
     let context = chunk_base + chunk::FIRMWARE_CONTEXT_OFFSET;
     // The configuration table is firmware's to serve: both SMBIOS entry
@@ -715,6 +728,8 @@ fn publish(
         framebuffer: screen,
         smbios3_entry,
         smbios_entry: legacy_entry,
+        nv_base,
+        nv_size,
         switches: switches.bits(),
     };
 

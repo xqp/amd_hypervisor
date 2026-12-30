@@ -4,11 +4,10 @@
 use alloc::boxed::Box;
 use core::{
     hint::spin_loop,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
 use emulate::{Capability, Commit, Data, Device, Hardware, Read, Region, Trap, Width, Write};
-use iommu::Translator;
 use log::{info, warn};
 use paging::{AddressSpace, CacheType, Mapping, Protection};
 use partition::Partition;
@@ -18,6 +17,7 @@ use x86_64::PhysAddr;
 
 use crate::{
     NvidiaError,
+    edid::{EdidEvent, EdidState},
     protocol::{
         self, LIBOS_MAX_REGION_ARGS, LIBOS_REGION_ARG_LEN, MSG_ELEMENT_HEADER_LEN,
         MsgElementHeader, QueueLocations,
@@ -25,7 +25,7 @@ use crate::{
     regs::{
         self, FUSE_OPT_LOT_CODE_0, FUSE_OPT_LOT_CODE_1, FUSE_OPT_PDI_0, FUSE_OPT_PDI_1,
         FUSE_OPT_WAFER_ID, FUSE_OPT_X_COORDINATE, FUSE_OPT_Y_COORDINATE, FUSE_PAGE, GSP_PAGE,
-        KNOWN_GPU_GID, PAGE, PMC_BOOT_0, PMC_BOOT_42, PMU_PAGE, PMU_QUEUE_DOORBELL,
+        KNOWN_GPU_GID, PAGE, PMC_BOOT_0, PMC_BOOT_42, PMGR_AUX_PAGE, PMU_PAGE, PMU_QUEUE_DOORBELL,
         PMU_SECOND_DOORBELL,
     },
 };
@@ -66,33 +66,28 @@ const MAX_PMU_LOG: u32 = 512;
 /// before going silent.
 const MAX_PMU_CAND_LOG: u32 = 32;
 
-/// One page: the read-chunk size and the per-page IOMMU translation unit for
-/// the candidate scan.
-const FBQ_SCAN_CHUNK: usize = 4096;
+/// Page size of one guest-RAM read in the full-memory GID scan ("Weg A").
+const RAM_SCAN_CHUNK: usize = 4096;
 
-/// How many distinct DMA-pointer candidates the register-write filter collects
-/// across the whole boot. Bounded so collection stays O(1) per write; sized to
-/// hold both raw and shifted interpretations of the PMU and GSP page writes.
-const MAX_FBQ_CANDIDATES: usize = 64;
+/// How many pages one scan step processes. Linux validated that the raw 16 GID
+/// bytes sit in a CPU-resident RM struct (`pGpu->gpuUuid.uuid`); its address
+/// does not transfer, so the hypervisor sweeps NPT-backed guest RAM for the
+/// known bytes and patches every hit. Bounded per step (here 64 MiB, on the
+/// order of tens of milliseconds) so a single VM-exit never runs long enough to
+/// trip a guest watchdog. The guest runs and services interrupts between
+/// doorbells, so what matters for safety is one step's duration, not the
+/// aggregate: even a doorbell burst stays safe. Larger steps shorten the
+/// worst-case sweep when the RM cache lands high in RAM (its physical address
+/// varies per boot), at the cost of a slightly longer stall per doorbell.
+const RAM_SCAN_PAGES_PER_STEP: u64 = 16384;
 
-/// Smallest value treated as a plausible sysmem DMA pointer (1 MiB): below this
-/// a page-aligned register write is a size or flag, not an address.
-const CAND_MIN_IOVA: u64 = 0x10_0000;
+/// How many full fruitless RAM passes to make before giving up. The GID becomes
+/// resident only once the driver constructs the GPU, which may be after the
+/// scan starts, so a pass that finds nothing restarts; this caps the retries.
+const MAX_RAM_PASSES: u32 = 4;
 
-/// Largest value treated as a plausible sysmem DMA pointer (64 GiB).
-const CAND_MAX_IOVA: u64 = 0x10_0000_0000;
-
-/// Bytes scanned per candidate, page by page through the IOMMU, when hunting
-/// the GID. Small because the GID sits near a buffer's start; kept bounded so
-/// scanning every candidate at a FUSE read cannot hang the guest.
-const CANDIDATE_SCAN_BYTES: u64 = 0x1_0000;
-
-/// Bytes of a candidate's first page logged to classify it (zero vs populated).
-const CANDIDATE_HEAD: usize = 16;
-
-/// How many times the candidate scan may run before giving up (in case the
-/// first `PDI_0` read precedes the GID DMA). Stops early on the first hit.
-const MAX_FBQ_SCANS: u32 = 6;
+/// Log a scan-progress line each time the cursor crosses a multiple of this.
+const RAM_SCAN_LOG_INTERVAL: u64 = 0x1000_0000;
 
 /// One NVIDIA GPU taken over at `ExitBootServices`.
 pub(crate) struct Controller {
@@ -119,45 +114,28 @@ pub(crate) struct Controller {
     /// Set once both PMU log budgets are spent, after which the PMU write path
     /// only forwards to hardware and reads one atomic — no lock, no logging.
     pmu_done: AtomicBool,
-    /// Distinct page-aligned DMA-pointer candidates seen in PMU register writes
-    /// across the whole boot; each is translated and scanned for the GID.
-    candidates: Mutex<Candidates>,
-    /// How many times the FBQ GID scan has run (capped at [`MAX_FBQ_SCANS`]).
-    fbq_scans: AtomicU32,
-    /// Set once the FBQ scan has patched the GID, so it never runs again.
-    fbq_done: AtomicBool,
-    /// Translates the FBQ pointer the PMU hands over from a device IOVA to a
-    /// guest physical address when the AMD IOMMU is in translated mode;
-    /// identity otherwise.
-    translator: Translator,
-}
-
-/// A bounded, deduplicated set of DMA-pointer candidates collected from PMU
-/// register writes.
-struct Candidates {
-    /// The candidate IOVAs; only the first `count` entries are valid.
-    iovas: [u64; MAX_FBQ_CANDIDATES],
-    /// How many entries of `iovas` are populated.
-    count: usize,
-}
-
-impl Candidates {
-    /// An empty set.
-    const fn new() -> Self {
-        Self {
-            iovas: [0; MAX_FBQ_CANDIDATES],
-            count: 0,
-        }
-    }
-
-    /// Records `iova` unless it is already present or the set is full.
-    fn insert(&mut self, iova: u64) {
-        if self.count >= MAX_FBQ_CANDIDATES || self.iovas[..self.count].contains(&iova) {
-            return;
-        }
-        self.iovas[self.count] = iova;
-        self.count += 1;
-    }
+    /// Next guest-physical page to inspect in the full-RAM GID scan ("Weg A").
+    ram_cursor: AtomicU64,
+    /// Set once the scan has patched the GID (or given up), after which no step
+    /// runs again.
+    ram_done: AtomicBool,
+    /// Set the first time a scan step is driven, to log the RAM top once.
+    ram_started: AtomicBool,
+    /// How many full RAM passes have completed ([`MAX_RAM_PASSES`]).
+    ram_passes: AtomicU32,
+    /// Total GID occurrences patched by the full-RAM scan so far.
+    ram_patched: AtomicU32,
+    /// Set once the scan has patched at least one GID occurrence, so a later
+    /// full pass that finds none can conclude every copy is now spoofed.
+    ram_ever_hit: AtomicBool,
+    /// Value of `ram_patched` at the current pass's start, to tell how many
+    /// occurrences a just-finished pass patched.
+    ram_pass_start_total: AtomicU32,
+    /// Set once the BAR0 traps have been dropped (on the first trapped access),
+    /// so the guest's hot MMIO accesses stop exiting. A one-shot.
+    traps_dropped: AtomicBool,
+    /// Per-channel DP-AUX state for deterministic monitor EDID serial spoofing.
+    edid: Mutex<EdidState>,
 }
 
 /// Bounded capture state for observing the PMU's FBQ setup. Holds only the
@@ -225,7 +203,6 @@ impl Controller {
         partition: &'static Partition,
         space: &mut AddressSpace,
         function: &Function,
-        translator: Translator,
     ) -> Result<&'static Self, NvidiaError> {
         let base = function.bars()[0]
             .memory_base()
@@ -333,21 +310,28 @@ impl Controller {
             state: Mutex::new(GspState::new()),
             pmu: Mutex::new(PmuCapture::new()),
             pmu_done: AtomicBool::new(false),
-            candidates: Mutex::new(Candidates::new()),
-            fbq_scans: AtomicU32::new(0),
-            fbq_done: AtomicBool::new(false),
-            translator,
+            ram_cursor: AtomicU64::new(0),
+            ram_done: AtomicBool::new(false),
+            ram_started: AtomicBool::new(false),
+            ram_passes: AtomicU32::new(0),
+            ram_patched: AtomicU32::new(0),
+            ram_ever_hit: AtomicBool::new(false),
+            ram_pass_start_total: AtomicU32::new(0),
+            traps_dropped: AtomicBool::new(false),
+            edid: Mutex::new(EdidState::new()),
         })))
     }
 
-    /// The three 4 KiB BAR0 pages this driver traps:
+    /// The four 4 KiB BAR0 pages this driver traps:
     /// - `GSP_PAGE` (`0x110000`, write-trapped) for GSP-RM mailbox and doorbell
     ///   interposition.
     /// - `PMU_PAGE` (`0x10a000`, write-trapped) for capture-only logging of the
     ///   PMU FBQ setup on CPU-RM (no scanning; writes forwarded to hardware).
     /// - `FUSE_PAGE` (`0x820000`, read/write-trapped) for CPU-RM PDI and ECID
     ///   fuse spoofing.
-    pub(crate) fn regions(controller: &'static Self) -> [Region; 3] {
+    /// - `PMGR_AUX_PAGE` (`0x00d000`, read/write-trapped) for `DisplayPort`
+    ///   I2C-over-AUX monitor EDID serial spoofing.
+    pub(crate) fn regions(controller: &'static Self) -> [Region; 4] {
         [
             Region {
                 gpa: controller.bar0 + GSP_PAGE,
@@ -366,6 +350,12 @@ impl Controller {
                 bytes: PAGE,
                 trap: Some(Trap::Everything),
                 device: Box::new(FusePage(controller)),
+            },
+            Region {
+                gpa: controller.bar0 + PMGR_AUX_PAGE,
+                bytes: PAGE,
+                trap: Some(Trap::Everything),
+                device: Box::new(PmgrAuxPage(controller)),
             },
         ]
     }
@@ -431,12 +421,6 @@ impl Controller {
     /// Writes to offsets other than `NV_PGSP_FALCON_MAILBOX0/1` and
     /// `NV_PGSP_QUEUE_HEAD` are forwarded immediately with no lock taken.
     fn page_write(&self, offset: u64, width: Width, value: u64) {
-        // Harvest DMA-pointer candidates from GSP-page writes too: the buffer
-        // pointer we are hunting may be programmed here rather than on the PMU
-        // page. Cheap filter, same as the PMU path.
-        if matches!(width, Width::Long) {
-            self.record_candidates(value);
-        }
         if offset == MAILBOX0_OFFSET || offset == MAILBOX1_OFFSET {
             self.mailbox_write(offset, value);
             self.write_mmio(offset, width, value);
@@ -547,30 +531,16 @@ impl Controller {
     /// guest.
     fn pmu_write(&self, offset: u64, width: Width, value: u64) {
         self.pmu_write_mmio(offset, width, value);
-        if matches!(width, Width::Long) {
-            self.record_candidates(value);
+        // Drive the full-RAM GID scan ("Weg A") off the steady PMU doorbell
+        // ring, decoupled from capture state so it runs even when capture never
+        // completes. One bounded step per doorbell, stops once it patches.
+        if offset == PMU_QUEUE_DOORBELL_OFFSET || offset == PMU_SECOND_DOORBELL_OFFSET {
+            self.scan_ram_step();
         }
         if self.pmu_done.load(Ordering::Relaxed) {
             return;
         }
         self.pmu_capture(offset, width, value);
-    }
-
-    /// Records DMA-pointer candidates from a 32-bit register `value`: the raw
-    /// value, and `value << 8` to catch NVIDIA Falcon `DMATRFBASE`-style bases
-    /// that store an address in 256-byte units (a raw filter alone misses
-    /// these, as the shifted form is not page-aligned). Each interpretation is
-    /// kept only when it is page-aligned and in the plausible sysmem range, so
-    /// doorbell counters and small or odd values are dropped without the lock;
-    /// only a value that passes takes the lock to dedup-insert.
-    fn record_candidates(&self, value: u64) {
-        for candidate in [value, value << 8] {
-            if candidate & (FBQ_SCAN_CHUNK as u64 - 1) == 0
-                && (CAND_MIN_IOVA..CAND_MAX_IOVA).contains(&candidate)
-            {
-                self.candidates.lock().insert(candidate);
-            }
-        }
     }
 
     /// Logs a bounded prefix of the PMU register-write sequence: each raw write
@@ -637,114 +607,169 @@ impl Controller {
         }
     }
 
-    /// Scans up to `len` bytes of the buffer at IOVA `iova_base`, page by page,
-    /// translating each page's IOVA to a GPA through the IOMMU before reading
-    /// it — the IOMMU maps pages independently, so one IOVA-contiguous
-    /// buffer is scattered across guest physical pages. Patches every GID
-    /// fully contained in a page and returns how many were replaced; a page
-    /// that will not translate or read ends the sweep.
-    fn scan_candidate(&self, iova_base: u64, len: u64, seed: &spoof::Seed) -> usize {
-        let mut buf = [0u8; FBQ_SCAN_CHUNK];
-        let mut replaced = 0usize;
-        let mut scanned = 0u64;
-        let mut iova = iova_base;
-        while scanned < len {
-            let Some(gpa) = self
-                .partition
-                .with_physical(|physical| self.translator.translate(&physical, iova))
-                .map(PhysAddr::as_u64)
-            else {
-                break;
-            };
-            let addr = PhysAddr::new(gpa);
-            if self
-                .partition
-                .with_physical(|physical| physical.read(addr, &mut buf))
-                .is_err()
-            {
-                break;
-            }
-            let hits = protocol::find_and_spoof_gid(&mut buf, &KNOWN_GPU_GID, seed);
-            if hits > 0 {
-                if let Err(error) = self
-                    .partition
-                    .with_physical(|physical| physical.write(addr, &buf))
-                {
-                    warn!("nvidia: failed to write spoofed GID at {addr:?}: {error}");
-                } else {
-                    replaced += hits;
-                    info!(
-                        "nvidia: spoofed {hits} GID occurrence(s) at iova {iova:#x} gpa {gpa:#x}"
-                    );
-                }
-            }
-            let Some(next) = iova.checked_add(FBQ_SCAN_CHUNK as u64) else {
-                break;
-            };
-            iova = next;
-            scanned += FBQ_SCAN_CHUNK as u64;
-        }
-        replaced
-    }
-
-    /// Hunts the GID across every collected DMA-pointer candidate and patches
-    /// it where found.
+    /// Advances the full-RAM GID scan by one bounded step ("Weg A").
     ///
-    /// Called only from a `NV_FUSE_OPT_PDI_0` read (GID-query time), never from
-    /// the hot PMU doorbell, and at most [`MAX_FBQ_SCANS`] times. Each
-    /// candidate IOVA is translated through the IOMMU and its first page
-    /// classified; unreadable or all-zero candidates are skipped cheaply,
-    /// and a populated one is scanned for the GID. All work is bounded, so
-    /// it cannot hang the guest.
-    fn scan_fbq(&self) -> usize {
-        if self.fbq_done.load(Ordering::Relaxed)
-            || self.fbq_scans.fetch_add(1, Ordering::Relaxed) >= MAX_FBQ_SCANS
-        {
-            return 0;
+    /// Linux validation showed the raw 16 GID bytes live in a CPU-resident RM
+    /// struct (`pGpu->gpuUuid.uuid`) whose address does not transfer to
+    /// Windows; so this sweeps NPT-backed guest RAM page by page for
+    /// [`KNOWN_GPU_GID`] and patches every occurrence with the spoofed
+    /// identity. One full sweep is spread across many PMU doorbell writes:
+    /// each step inspects only [`RAM_SCAN_PAGES_PER_STEP`] pages, so no single
+    /// VM-exit stalls the guest and the sweep spreads across the steady PMU
+    /// doorbell ring that drives it. Pages that are not readable guest RAM
+    /// (holes, MMIO, hypervisor-owned) are skipped cheaply. The GID is resident
+    /// only once the driver has constructed the GPU, which may be after the
+    /// scan starts, so a pass that finds nothing restarts rather than stopping.
+    /// It does not stop on the first hit: RM may cache the GID in more than one
+    /// struct (nvidia-smi reads one, other subsystems may read another), so the
+    /// sweep patches every occurrence and only stops once a full pass after the
+    /// first hit finds none left — or after [`MAX_RAM_PASSES`] passes (a
+    /// diagnostic that the bytes are not in reachable RAM in this form).
+    fn scan_ram_step(&self) {
+        if self.ram_done.load(Ordering::Relaxed) {
+            return;
         }
-        let (iovas, count) = {
-            let candidates = self.candidates.lock();
-            (candidates.iovas, candidates.count)
-        };
-        if count == 0 {
-            return 0;
+        let top = ram_top();
+        if !self.ram_started.swap(true, Ordering::Relaxed) {
+            info!("nvidia: RAM scan first step, top={top:#x}");
+        }
+        if top == 0 {
+            return;
         }
 
         let seed = config::serial_seed();
-        let mut replaced = 0usize;
-        for &iova in &iovas[..count] {
-            let Some(gpa) = self
+        let mut buf = [0u8; RAM_SCAN_CHUNK];
+        let mut cursor = self.ram_cursor.load(Ordering::Relaxed);
+        for _ in 0..RAM_SCAN_PAGES_PER_STEP {
+            if cursor >= top {
+                let pass = self.ram_passes.fetch_add(1, Ordering::Relaxed) + 1;
+                let total = self.ram_patched.load(Ordering::Relaxed);
+                let pass_start = self.ram_pass_start_total.swap(total, Ordering::Relaxed);
+                let this_pass = total - pass_start;
+                let ever_hit = self.ram_ever_hit.load(Ordering::Relaxed);
+                if ever_hit && this_pass == 0 {
+                    // A full pass after the first hit found no GID left: every
+                    // resident copy is now spoofed (not just the one nvidia-smi
+                    // happens to read), so the sweep is done.
+                    self.ram_done.store(true, Ordering::Relaxed);
+                    info!("nvidia: RAM scan complete, all {total} GID copy(ies) spoofed");
+                } else if pass >= MAX_RAM_PASSES {
+                    self.ram_done.store(true, Ordering::Relaxed);
+                    info!(
+                        "nvidia: RAM scan gave up after {pass} pass(es), patched {total} GID total"
+                    );
+                } else {
+                    info!(
+                        "nvidia: RAM scan pass {pass} complete, patched {this_pass} this pass ({total} total); restarting"
+                    );
+                }
+                cursor = 0;
+                break;
+            }
+            let addr = PhysAddr::new(cursor);
+            if self
                 .partition
-                .with_physical(|physical| self.translator.translate(&physical, iova))
-                .map(PhysAddr::as_u64)
-            else {
-                continue;
-            };
-            let mut head = [0u8; CANDIDATE_HEAD];
-            let readable = self
-                .partition
-                .with_physical(|physical| physical.read(PhysAddr::new(gpa), &mut head))
-                .is_ok();
-            let populated = head.iter().any(|&byte| byte != 0);
-            info!(
-                "nvidia: cand iova {iova:#x} -> gpa {gpa:#x} readable={readable} populated={populated} head={head:02x?}"
-            );
-            if readable && populated {
-                replaced += self.scan_candidate(iova, CANDIDATE_SCAN_BYTES, &seed);
-                if replaced > 0 {
-                    break;
+                .with_physical(|physical| physical.read(addr, &mut buf))
+                .is_ok()
+            {
+                // Locate the GID within the page before patching overwrites it,
+                // so the diagnostic can report its exact address and form.
+                let site = first_gid_offset(&buf);
+                let hits = protocol::find_and_spoof_gid(&mut buf, &KNOWN_GPU_GID, &seed);
+                if hits > 0 {
+                    match self
+                        .partition
+                        .with_physical(|physical| physical.write(addr, &buf))
+                    {
+                        Ok(_) => {
+                            self.ram_patched.fetch_add(
+                                u32::try_from(hits).unwrap_or(u32::MAX),
+                                Ordering::Relaxed,
+                            );
+                            self.ram_ever_hit.store(true, Ordering::Relaxed);
+                            // Do not stop here: RM may hold more than one copy of
+                            // the GID (nvidia-smi reads one, other subsystems may
+                            // read another), so keep sweeping and patch every
+                            // occurrence; logging each gpa also shows how many
+                            // copies exist and where.
+                            info!(
+                                "nvidia: RAM scan spoofed {hits} GID occurrence(s) at gpa {cursor:#x}"
+                            );
+                            if let Some((offset, reversed)) = site {
+                                self.log_gid_site(cursor, offset, reversed);
+                            }
+                        }
+                        Err(error) => {
+                            warn!(
+                                "nvidia: RAM scan failed to write spoofed GID at {addr:?}: {error}"
+                            );
+                        }
+                    }
                 }
             }
+            let next = cursor + RAM_SCAN_CHUNK as u64;
+            if next / RAM_SCAN_LOG_INTERVAL != cursor / RAM_SCAN_LOG_INTERVAL {
+                info!("nvidia: RAM scan progress gpa {next:#x} / {top:#x}");
+            }
+            cursor = next;
         }
+        self.ram_cursor.store(cursor, Ordering::Relaxed);
+    }
 
-        if replaced > 0 {
-            self.fbq_done.store(true, Ordering::Relaxed);
-            info!("nvidia: candidate scan patched {replaced} GID occurrence(s)");
+    /// Diagnostic: dumps a window of guest RAM around a patched GID occurrence
+    /// (`0x80` bytes before through the GID and `0x40` after) so the owner can
+    /// be read off the log — a Windows `POOL_HEADER` tag before the enclosing
+    /// allocation, or the surrounding RM struct — and kernel pool told from a
+    /// user-space heap. Read-only beyond the GID patch itself; no guest change.
+    fn log_gid_site(&self, page_gpa: u64, offset: usize, reversed: bool) {
+        let form = if reversed { "reversed" } else { "natural" };
+        let exact = page_gpa + u64::try_from(offset).unwrap_or(0);
+        let Some(start) = exact.checked_sub(0x80) else {
+            return;
+        };
+        let mut window = [0u8; 0xC0];
+        if self
+            .partition
+            .with_physical(|physical| physical.read(PhysAddr::new(start), &mut window))
+            .is_ok()
+        {
+            info!(
+                "nvidia: GID site gpa {exact:#x} (page off {offset:#x}, {form}); ctx {start:#x} (+0x80=GID): {window:02x?}"
+            );
         } else {
-            let attempts = self.fbq_scans.load(Ordering::Relaxed);
-            info!("nvidia: no GID among {count} candidate(s) (attempt {attempts}/{MAX_FBQ_SCANS})");
+            info!(
+                "nvidia: GID site gpa {exact:#x} (page off {offset:#x}, {form}); context unreadable"
+            );
         }
-        replaced
+    }
+
+    /// Drops all three BAR0 traps on the first trapped access and never traps
+    /// again (a one-shot). The doorbell-driven UUID scan and the fuse spoof are
+    /// disabled for now because the per-doorbell VM exits lag the GPU badly
+    /// under load; with the traps gone the guest reaches the real PMU, GSP and
+    /// `NV_FUSE` registers directly, so nothing is spoofed this boot.
+    fn maybe_drop_traps(&self) {
+        if self.traps_dropped.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        info!(
+            "nvidia: dropping BAR0 traps (doorbell UUID scan disabled to avoid GPU lag under load)"
+        );
+        self.drop_trap(PMU_PAGE, "PMU");
+        self.drop_trap(GSP_PAGE, "GSP");
+        self.drop_trap(FUSE_PAGE, "FUSE");
+    }
+
+    /// Reveals one trapped BAR0 page to the guest, forwarding its accesses
+    /// straight to hardware from now on.
+    fn drop_trap(&self, page: u64, name: &str) {
+        let gpa = self.bar0 + page;
+        match self.partition.reveal(gpa, PAGE) {
+            Ok(()) => info!("nvidia: dropped {name} trap at gpa {gpa:#x}"),
+            Err(error) => {
+                warn!("nvidia: failed to drop {name} trap at gpa {gpa:#x}: {error}");
+            }
+        }
     }
 
     /// Performs a volatile MMIO read from the mapped GSP register page at the
@@ -783,6 +808,33 @@ fn combine_adjacent(prev_off: u64, prev_word: u32, off: u64, word: u32) -> Optio
     } else {
         None
     }
+}
+
+/// The top of guest RAM: the number of bytes the adopted direct map covers,
+/// which is the upper bound the full-RAM scan sweeps to. `0` if no direct map
+/// is adopted yet, which keeps the scan from running.
+fn ram_top() -> u64 {
+    paging::direct_walk().map_or(0, |walk| walk.direct_map().size())
+}
+
+/// The first offset in `page` where [`KNOWN_GPU_GID`] appears, natural or
+/// byte-reversed, with which form it was — for the diagnostic that reports
+/// where in its page each patched copy sat. `None` if the page holds neither
+/// form (it will not, once `find_and_spoof_gid` has reported a hit).
+fn first_gid_offset(page: &[u8]) -> Option<(usize, bool)> {
+    let mut reversed = KNOWN_GPU_GID;
+    reversed.reverse();
+    let len = KNOWN_GPU_GID.len();
+    (0..=page.len().saturating_sub(len)).find_map(|start| {
+        let window = &page[start..start + len];
+        if window == KNOWN_GPU_GID {
+            Some((start, false))
+        } else if window == reversed {
+            Some((start, true))
+        } else {
+            None
+        }
+    })
 }
 
 /// Byte width of an MMIO access, for diagnostic logging.
@@ -868,6 +920,7 @@ impl Device for GspPage {
     }
 
     fn write(&self, access: Write<'_>) -> Commit {
+        self.0.maybe_drop_traps();
         self.0
             .page_write(access.offset(), access.width(), access.value().as_u64());
         Commit::Discard
@@ -898,6 +951,7 @@ impl Device for PmuPage {
     fn write(&self, access: Write<'_>) -> Commit {
         self.0
             .pmu_write(access.offset(), access.width(), access.value().as_u64());
+        self.0.maybe_drop_traps();
         Commit::Discard
     }
 }
@@ -906,10 +960,8 @@ impl Device for PmuPage {
 /// PDI and ECID fuse registers read by CPU-RM drivers when deriving the GPU
 /// UUID and chip identity.
 ///
-/// Reading `NV_FUSE_OPT_PDI_0` also triggers the one-shot FBQ GID scan: that
-/// read coincides with the driver's GID query, by which time the PMU has
-/// DMA'd the computed GID into its buffer, so it is both a timely and a rare
-/// trigger — unlike the hot PMU doorbell.
+/// Reading `NV_FUSE_OPT_PDI_0` also kicks the full-RAM GID scan: that read
+/// coincides with the driver's GID query, a timely and rare trigger.
 struct FusePage(&'static Controller);
 
 impl FusePage {
@@ -953,15 +1005,15 @@ impl Device for FusePage {
     }
 
     fn read(&self, access: Read<'_>) -> Data {
+        self.0.maybe_drop_traps();
         let real = access
             .hardware()
             .unwrap_or_else(|| Data::from_u64(0, access.width()));
         let offset = access.offset();
         // The driver reads PDI_0 as part of a GID query: a rare, well-timed
-        // moment to scan the FBQ buffer for the computed GID (never the hot
-        // doorbell). The scan is self-limiting and patches at most once.
+        // kick for the full-RAM scan (the source poll runs off the doorbell).
         if offset == FUSE_OPT_PDI_0 {
-            self.0.scan_fbq();
+            self.0.scan_ram_step();
         }
         let Some(mask) = Self::identity_mask(offset) else {
             return real;
@@ -977,6 +1029,76 @@ impl Device for FusePage {
     }
 
     fn write(&self, _access: Write<'_>) -> Commit {
+        self.0.maybe_drop_traps();
+        Commit::Hardware
+    }
+}
+
+/// BAR0 `NV_PMGR` DP-AUX page (`0x00d000`), exposed as an `emulate::Device` to
+/// deterministically spoof monitor EDID serial numbers on `DisplayPort`
+/// I2C-over-AUX reads.
+///
+/// Unlike `PMU_PAGE` / `GSP_PAGE` / `FUSE_PAGE`, this page is only accessed
+/// during display bring-up, hot-plug, and DDC/EDID queries — never on 3D
+/// render hot paths — so its trap stays installed for the lifetime of the boot.
+struct PmgrAuxPage(&'static Controller);
+
+impl Device for PmgrAuxPage {
+    fn capability(&self) -> Capability {
+        Capability::scalar()
+    }
+
+    fn hardware(&self) -> Hardware {
+        Hardware::Reached
+    }
+
+    fn read(&self, access: Read<'_>) -> Data {
+        let real = access
+            .hardware()
+            .unwrap_or_else(|| Data::from_u64(0, access.width()));
+        if access.width() != Width::Long {
+            return real;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "width is verified to be Width::Long (32-bit MMIO register)"
+        )]
+        let raw_word = real.as_u64() as u32;
+        let seed = config::serial_seed();
+        let (spoofed, event) = self.0.edid.lock().on_read(access.offset(), raw_word, &seed);
+        match event {
+            Some(EdidEvent::DpAux { channel, count }) if count <= 4 => {
+                info!(
+                    "nvidia: spoofed monitor EDID base block on DP-AUX ch{channel} (count={count})"
+                );
+            }
+            Some(EdidEvent::HdmiI2c { port, count }) if count <= 4 => {
+                info!(
+                    "nvidia: spoofed monitor EDID base block on HDMI I2C port{port} (count={count})"
+                );
+            }
+            _ => {}
+        }
+        Data::from_u64(u64::from(spoofed), access.width())
+    }
+
+    fn write(&self, access: Write<'_>) -> Commit {
+        if access.width() == Width::Long {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "width is verified to be Width::Long (32-bit MMIO register)"
+            )]
+            let word = access.value().as_u64() as u32;
+            let seed = config::serial_seed();
+            if let Some(EdidEvent::HdmiBitBang { port, count }) =
+                self.0.edid.lock().on_write(access.offset(), word, &seed)
+                && count <= 4
+            {
+                info!(
+                    "nvidia: spoofed monitor EDID base block on HDMI bit-bang I2C port{port} (count={count})"
+                );
+            }
+        }
         Commit::Hardware
     }
 }
@@ -988,18 +1110,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gsp_fuse_and_pmu_pages_do_not_collide() {
+    fn gsp_fuse_pmu_and_pmgr_pages_do_not_collide() {
         assert_ne!(GSP_PAGE, FUSE_PAGE);
         assert_ne!(GSP_PAGE, PMU_PAGE);
         assert_ne!(FUSE_PAGE, PMU_PAGE);
+        assert_ne!(PMGR_AUX_PAGE, GSP_PAGE);
+        assert_ne!(PMGR_AUX_PAGE, FUSE_PAGE);
+        assert_ne!(PMGR_AUX_PAGE, PMU_PAGE);
         assert_eq!(regs::PGSP_FALCON_MAILBOX0 & !(PAGE - 1), GSP_PAGE);
         assert_eq!(regs::PGSP_FALCON_MAILBOX1 & !(PAGE - 1), GSP_PAGE);
         assert_eq!(regs::PGSP_QUEUE_HEAD & !(PAGE - 1), GSP_PAGE);
         assert_eq!(PMU_QUEUE_DOORBELL & !(PAGE - 1), PMU_PAGE);
         assert_eq!(PMU_SECOND_DOORBELL & !(PAGE - 1), PMU_PAGE);
-        assert!(GSP_PAGE + PAGE <= regs::MIN_BAR0_EXTENT);
-        assert!(FUSE_PAGE + PAGE <= regs::MIN_BAR0_EXTENT);
-        assert!(PMU_PAGE + PAGE <= regs::MIN_BAR0_EXTENT);
+        const {
+            assert!(
+                regs::DP_AUX_BASE_OFFSET + (regs::DP_AUX_CHANNELS as u64) * regs::DP_AUX_STRIDE
+                    <= PAGE
+            );
+            assert!(GSP_PAGE + PAGE <= regs::MIN_BAR0_EXTENT);
+            assert!(FUSE_PAGE + PAGE <= regs::MIN_BAR0_EXTENT);
+            assert!(PMU_PAGE + PAGE <= regs::MIN_BAR0_EXTENT);
+            assert!(PMGR_AUX_PAGE + PAGE <= regs::MIN_BAR0_EXTENT);
+        }
     }
 
     #[test]

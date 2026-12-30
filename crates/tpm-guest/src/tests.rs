@@ -14,6 +14,7 @@ mod image;
 mod lifecycle;
 mod mailbox;
 mod pcr;
+mod persistence;
 mod platform;
 mod rsa;
 mod support;

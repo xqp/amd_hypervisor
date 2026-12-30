@@ -25,23 +25,38 @@
 //! trapping already spends.
 
 use alloc::boxed::Box;
-use core::hint::spin_loop;
+use core::{
+    hint::spin_loop,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 use emulate::{Capability, Commit, Data, Device, Hardware, Read, Region, Trap, Width, Write};
 use iommu::Translator;
 use log::{info, warn};
+use memory::Physical;
 use paging::{AddressSpace, CacheType, Mapping, Protection};
 use partition::Partition;
 use pci::Function;
-use spin::Mutex;
+use spin::{Mutex, RwLock};
 use x86_64::{PhysAddr, VirtAddr};
 
 use crate::{
     NvmeError,
-    command::{self, Identified},
+    command::{self, Identified, IoRead},
+    disk_meta::{DiskMeta, SectorEvent},
     identify,
     regs::{self, Aqa, Cap, Cc, PAGE},
 };
+
+/// Maximum number of I/O submission and completion queues tracked per
+/// controller (`qid` `1..=MAX_IO_QUEUES`).
+const MAX_IO_QUEUES: usize = 64;
+
+/// Maximum overlapping metadata reads tracked in a single I/O doorbell ring.
+const MAX_WATCHED_BATCH: usize = 8;
+
+/// Maximum number of initial admin submissions logged for diagnostics.
+const ADMIN_DIAG_LIMIT: u32 = 8;
 
 /// How many identify commands may be awaiting answers at once, and how many
 /// stragglers from answers given up on may be remembered.
@@ -80,8 +95,16 @@ pub(crate) struct Controller {
     /// Translates this controller's DMA addresses through the AMD IOMMU when
     /// active, or passes guest physical addresses through unchanged.
     translator: Translator,
-    /// Everything a write can change.
+    /// Everything a write can change on the admin queues.
     admin: Mutex<Admin>,
+    /// Tracked I/O submission queues, indexed by `qid - 1`.
+    io_sqs: [Mutex<Option<IoSq>>; MAX_IO_QUEUES],
+    /// Tracked I/O completion queues, indexed by `cqid - 1`.
+    io_cqs: [Mutex<Option<IoCq>>; MAX_IO_QUEUES],
+    /// Watched on-disk metadata LBAs (MBR, GPT primary/backup, partition VBRs).
+    meta: RwLock<DiskMeta>,
+    /// Bounded diagnostic log counter for early admin submissions.
+    diag_logged: AtomicU32,
 }
 
 impl Controller {
@@ -142,6 +165,10 @@ impl Controller {
             stride,
             translator,
             admin: Mutex::new(Admin::new()),
+            io_sqs: [const { Mutex::new(None) }; MAX_IO_QUEUES],
+            io_cqs: [const { Mutex::new(None) }; MAX_IO_QUEUES],
+            meta: RwLock::new(DiskMeta::new()),
+            diag_logged: AtomicU32::new(0),
         })))
     }
 
@@ -183,23 +210,52 @@ impl Controller {
     /// itself goes on to the hardware; what this remembers is what the
     /// admin queues were configured as.
     fn configured(&self, offset: u64, width: Width, value: u64) {
-        let mut admin = self.admin.lock();
-        admin.configure(offset, width, value);
+        let was_reset = {
+            let mut admin = self.admin.lock();
+            admin.configure(offset, width, value)
+        };
+        if was_reset {
+            self.clear_io_queues();
+        }
     }
 
-    /// What becomes of a doorbell write: every one but the admin submission
-    /// queue's tail is rung and forgotten.
+    /// Drops all tracked I/O queues after a controller disable or subsystem
+    /// reset.
+    fn clear_io_queues(&self) {
+        for sq in &self.io_sqs {
+            *sq.lock() = None;
+        }
+        for cq in &self.io_cqs {
+            *cq.lock() = None;
+        }
+    }
+
+    /// What becomes of a doorbell write: admin submissions are watched for
+    /// identifies and I/O queue setup; I/O submissions check only the tiny
+    /// metadata-LBA table before ringing hardware.
     fn doorbell(&self, offset: u64, width: Width, value: u64) -> Commit {
-        // The one thing the storage path pays for the spoofing: a comparison
-        // and a volatile write, with no lock held and nothing allocated. The
-        // admin completion queue's head doorbell is here too, at the stride,
-        // and needs nothing more — the driver reads the queue by phase, and
-        // where the guest has consumed to is the hardware's business.
-        if offset != 0 {
-            self.ring(offset, width, value);
+        if offset == 0 {
+            self.submitted(width, value);
             return Commit::Discard;
         }
-        self.submitted(width, value);
+        if offset.is_multiple_of(self.stride) {
+            let slot = offset / self.stride;
+            if slot >= 2 {
+                let qid = slot / 2;
+                if let Ok(qid_u16) = u16::try_from(qid)
+                    && usize::from(qid_u16) <= MAX_IO_QUEUES
+                {
+                    if slot & 1 == 0 {
+                        self.io_submitted(qid_u16, offset, width, value);
+                        return Commit::Discard;
+                    }
+                    self.ring(offset, width, value);
+                    self.io_cq_head(qid_u16, low_word(value));
+                    return Commit::Discard;
+                }
+            }
+        }
+        self.ring(offset, width, value);
         Commit::Discard
     }
 
@@ -269,11 +325,11 @@ impl Controller {
             let mut entry = [0; 64];
             let read = self.partition.with_physical(|physical| {
                 let where_ = self.translator.translate(&physical, iova.as_u64());
-                where_.map(|where_| physical.read(where_, &mut entry))
+                where_.map(|where_| (where_, physical.read(where_, &mut entry)))
             });
-            match read {
-                Some(Ok(())) => {}
-                Some(Err(error)) => {
+            let translated = match read {
+                Some((where_, Ok(()))) => where_,
+                Some((_, Err(error))) => {
                     warn!(
                         "nvme: an admin submission could not be read at {iova:?}: {error}; the \
                          commands from it pass unwatched"
@@ -287,17 +343,79 @@ impl Controller {
                     );
                     break;
                 }
+            };
+            if self.diag_logged.fetch_add(1, Ordering::Relaxed) < ADMIN_DIAG_LIMIT {
+                let prp1 = u64::from_le_bytes([
+                    entry[24], entry[25], entry[26], entry[27], entry[28], entry[29], entry[30],
+                    entry[31],
+                ]);
+                let prp2 = u64::from_le_bytes([
+                    entry[32], entry[33], entry[34], entry[35], entry[36], entry[37], entry[38],
+                    entry[39],
+                ]);
+                info!(
+                    "nvme: admin sqe at={at} gpa={:#x} op={:#04x} flags={:#04x} cns={:#04x} prp1={:#x} prp2={:#x}",
+                    translated.as_u64(),
+                    entry[0],
+                    entry[1],
+                    entry[40],
+                    prp1,
+                    prp2
+                );
             }
-            if let command::Admin::Identify(identify) = command::admin(&entry) {
+            self.record_admin_command(admin, command::admin(&entry));
+        }
+        if let Some(submission) = &mut admin.submission {
+            submission.along = tail % entries;
+        }
+    }
+
+    /// Applies one decoded admin submission to the admin or I/O queue shadow.
+    fn record_admin_command(&self, admin: &mut Admin, cmd: command::Admin) {
+        match cmd {
+            command::Admin::Identify(identify) => {
                 info!(
                     "nvme: identify {} asking for {:?} is held for its answer",
                     identify.cid, identify.what
                 );
                 admin.hold(identify);
             }
-        }
-        if let Some(submission) = &mut admin.submission {
-            submission.along = tail % entries;
+            command::Admin::CreateIoCq { qid, entries, base } => {
+                if let Some(slot) = self.io_cqs.get(usize::from(qid - 1)) {
+                    *slot.lock() = Some(IoCq {
+                        base,
+                        entries,
+                        head: 0,
+                        phase: true,
+                    });
+                }
+            }
+            command::Admin::CreateIoSq {
+                qid,
+                entries,
+                cqid,
+                base,
+            } => {
+                if let Some(slot) = self.io_sqs.get(usize::from(qid - 1)) {
+                    *slot.lock() = Some(IoSq {
+                        base,
+                        entries,
+                        cqid,
+                        along: 0,
+                    });
+                }
+            }
+            command::Admin::DeleteIoSq { qid } => {
+                if let Some(slot) = self.io_sqs.get(usize::from(qid - 1)) {
+                    *slot.lock() = None;
+                }
+            }
+            command::Admin::DeleteIoCq { qid } => {
+                if let Some(slot) = self.io_cqs.get(usize::from(qid - 1)) {
+                    *slot.lock() = None;
+                }
+            }
+            command::Admin::Through => {}
         }
     }
 
@@ -396,6 +514,12 @@ impl Controller {
                                 pending.response.controller(&physical, self.translator);
                             }
                             Identified::Namespace => {
+                                if let Some(shift) = pending
+                                    .response
+                                    .namespace_lba_shift(&physical, self.translator)
+                                {
+                                    self.meta.write().set_lba_shift(shift);
+                                }
                                 pending.response.namespace(&physical, self.translator);
                             }
                             Identified::NamespaceDescriptors => {
@@ -424,6 +548,206 @@ impl Controller {
             queue.along = along;
         }
         admin.phase = phase;
+    }
+
+    /// Tracks the guest's I/O CQ head doorbell so our phase stays in sync
+    /// without scanning completions on ordinary I/O.
+    fn io_cq_head(&self, cqid: u16, new_head: u16) {
+        let Some(slot) = self.io_cqs.get(usize::from(cqid - 1)) else {
+            return;
+        };
+        let mut guard = slot.lock();
+        if let Some(cq) = guard.as_mut() {
+            let wrapped_head = new_head % cq.entries;
+            if wrapped_head < cq.head {
+                cq.phase = !cq.phase;
+            }
+            cq.head = wrapped_head;
+        }
+    }
+
+    /// Handles an I/O submission queue tail doorbell write.
+    ///
+    /// Fast path: when no newly submitted Read touches a watched metadata LBA,
+    /// rings hardware and returns with no waiting.
+    fn io_submitted(&self, qid: u16, offset: u64, width: Width, value: u64) {
+        let tail = low_word(value);
+        let mut watched: [Option<IoRead>; MAX_WATCHED_BATCH] = [None; MAX_WATCHED_BATCH];
+        let mut watched_count = 0usize;
+        let mut cqid = 0u16;
+
+        if let Some(slot) = self.io_sqs.get(usize::from(qid - 1)) {
+            let mut guard = slot.lock();
+            if let Some(sq) = guard.as_mut() {
+                cqid = sq.cqid;
+                let (base, entries, from) = (sq.base, sq.entries, sq.along);
+                let count = announced(from, tail, entries);
+                let meta = self.meta.read();
+                self.partition.with_physical(|physical| {
+                    for step in 0..count {
+                        let at = (u32::from(from) + step) % u32::from(entries);
+                        let Some(iova) = queue_entry(base, at, command::SUBMISSION) else {
+                            break;
+                        };
+                        let Some(where_) = self.translator.translate(&physical, iova.as_u64())
+                        else {
+                            break;
+                        };
+                        let mut entry = [0u8; 64];
+                        if physical.read(where_, &mut entry).is_err() {
+                            break;
+                        }
+                        if let Some(read) = command::io_read(&entry)
+                            && meta.overlaps(read.slba, read.nlb)
+                            && watched_count < MAX_WATCHED_BATCH
+                        {
+                            watched[watched_count] = Some(read);
+                            watched_count += 1;
+                        }
+                    }
+                });
+                sq.along = tail % entries;
+            }
+        }
+
+        self.ring(offset, width, value);
+        if watched_count == 0 || cqid == 0 {
+            return;
+        }
+        self.await_and_patch_io_reads(qid, cqid, &mut watched[..watched_count]);
+    }
+
+    /// Waits for watched I/O metadata reads to post to `cqid` and patches
+    /// their completion buffers in place.
+    fn await_and_patch_io_reads(&self, sqid: u16, cqid: u16, pending: &mut [Option<IoRead>]) {
+        let Some(cq_slot) = self.io_cqs.get(usize::from(cqid - 1)) else {
+            return;
+        };
+        let mut patience = ANSWER_SPINS;
+        loop {
+            let mut remaining = false;
+            {
+                let cq_opt = *cq_slot.lock();
+                let Some(cq) = cq_opt else {
+                    return;
+                };
+                self.partition.with_physical(|physical| {
+                    let mut idx = cq.head;
+                    let mut phase = cq.phase;
+                    for _ in 0..cq.entries {
+                        let Some(iova) = queue_entry(cq.base, u32::from(idx), command::COMPLETION)
+                        else {
+                            break;
+                        };
+                        let Some(where_) = self.translator.translate(&physical, iova.as_u64())
+                        else {
+                            break;
+                        };
+                        let mut entry = [0u8; 16];
+                        if physical.read(where_, &mut entry).is_err() {
+                            break;
+                        }
+                        let cqe = command::completion(&entry);
+                        if cqe.phase != phase {
+                            break;
+                        }
+                        if cqe.sqid == sqid {
+                            for slot in pending.iter_mut() {
+                                if let Some(read) = *slot
+                                    && read.cid == cqe.cid
+                                {
+                                    *slot = None;
+                                    if cqe.succeeded {
+                                        self.patch_io_read(&physical, read);
+                                    }
+                                }
+                            }
+                        }
+                        let (next, wrapped) = advanced(idx, cq.entries);
+                        idx = next;
+                        if wrapped {
+                            phase = !phase;
+                        }
+                    }
+                });
+            }
+            for slot in pending.iter() {
+                if slot.is_some() {
+                    remaining = true;
+                    break;
+                }
+            }
+            if !remaining {
+                return;
+            }
+            if patience == 0 {
+                warn!("nvme: timed out waiting for metadata I/O read on sq{sqid}/cq{cqid}");
+                return;
+            }
+            spin_loop();
+            patience -= 1;
+        }
+    }
+
+    /// Patches any watched metadata sectors inside a completed `IoRead`'s PRP
+    /// transfer buffer.
+    fn patch_io_read(&self, physical: &Physical, read: IoRead) {
+        let block_bytes = self.meta.read().block_bytes();
+        let total_bytes = u64::from(read.nlb).saturating_mul(block_bytes as u64);
+        let seed = config::serial_seed();
+        let mut sector = [0u8; 4096];
+
+        for idx in 0..read.nlb {
+            let lba = read.slba.saturating_add(u64::from(idx));
+            if self.meta.read().kind_of(lba).is_none() {
+                continue;
+            }
+            let byte_off = u64::from(idx).saturating_mul(block_bytes as u64);
+            if !prp_rw(
+                physical,
+                self.translator,
+                read.prp1,
+                read.prp2,
+                total_bytes,
+                byte_off,
+                &mut sector[..block_bytes],
+                false,
+            ) {
+                continue;
+            }
+            let event = self
+                .meta
+                .write()
+                .process_sector(lba, &mut sector[..block_bytes], &seed);
+            if event.modified() {
+                let _ = prp_rw(
+                    physical,
+                    self.translator,
+                    read.prp1,
+                    read.prp2,
+                    total_bytes,
+                    byte_off,
+                    &mut sector[..block_bytes],
+                    true,
+                );
+                match event {
+                    SectorEvent::MbrSpoofed { old, new } => {
+                        info!("nvme: spoofed MBR signature {old:#010x} -> {new:#010x}");
+                    }
+                    SectorEvent::NtfsSpoofed { lba, old, new } => {
+                        info!(
+                            "nvme: spoofed NTFS volume serial at lba {lba}: {old:#018x} -> {new:#018x}"
+                        );
+                    }
+                    SectorEvent::FatSpoofed { lba, old, new } => {
+                        info!(
+                            "nvme: spoofed FAT volume serial at lba {lba}: {old:#010x} -> {new:#010x}"
+                        );
+                    }
+                    SectorEvent::Unchanged => {}
+                }
+            }
+        }
     }
 }
 
@@ -517,21 +841,23 @@ impl Admin {
 
     /// Applies a register write to the admin shadow, splitting a 64-bit write
     /// that spans an 8-byte-aligned pair of 32-bit registers into its halves.
-    fn configure(&mut self, offset: u64, width: Width, value: u64) {
+    ///
+    /// Returns `true` if the controller was disabled or reset (so I/O queues
+    /// must also be dropped).
+    fn configure(&mut self, offset: u64, width: Width, value: u64) -> bool {
         if width == Width::Quad && regs::is_dword_pair(offset) {
-            self.configure_register(offset, Width::Long, value & 0xffff_ffff);
-            self.configure_register(offset + 4, Width::Long, value >> 32);
+            let a = self.configure_register(offset, Width::Long, value & 0xffff_ffff);
+            let b = self.configure_register(offset + 4, Width::Long, value >> 32);
+            a || b
         } else {
-            self.configure_register(offset, width, value);
+            self.configure_register(offset, width, value)
         }
     }
 
     /// Applies one register write that lies within a single register.
-    fn configure_register(&mut self, offset: u64, width: Width, value: u64) {
+    fn configure_register(&mut self, offset: u64, width: Width, value: u64) -> bool {
         match regs::named(offset) {
-            regs::Named::Configuration => {
-                self.enable(Cc::from(low_double(value)).enabled());
-            }
+            regs::Named::Configuration => self.enable(Cc::from(low_double(value)).enabled()),
             regs::Named::SubsystemReset => {
                 // Only writing `"NVMe"` (`0x4e56_4d65`) triggers an NVM
                 // subsystem reset (`NVMe` 2.0 §3.1.3.7); any other value is a
@@ -539,7 +865,9 @@ impl Admin {
                 if width == Width::Long && low_double(value) == regs::NSSR_MAGIC {
                     self.reset();
                     self.enabled = false;
+                    return true;
                 }
+                false
             }
             regs::Named::Attributes => {
                 // Only a whole dword names both queues' depths; a narrower
@@ -555,14 +883,17 @@ impl Admin {
                     );
                     self.attributes(attributes);
                 }
+                false
             }
             regs::Named::SubmissionBase { within } => {
                 self.submission_base(within, width, value);
+                false
             }
             regs::Named::CompletionBase { within } => {
                 self.completion_base(within, width, value);
+                false
             }
-            regs::Named::Other => {}
+            regs::Named::Other => false,
         }
     }
 
@@ -571,11 +902,14 @@ impl Admin {
     /// A controller taken down loses its queues, and the next enable
     /// configures new ones; the shadow has to agree, or it will read
     /// submissions out of memory nothing occupies.
-    fn enable(&mut self, enabled: bool) {
+    fn enable(&mut self, enabled: bool) -> bool {
+        let mut reset = false;
         if self.enabled && !enabled {
             self.reset();
+            reset = true;
         }
         self.enabled = enabled;
+        reset
     }
 
     /// Records the queues' attributes and builds whatever queues they
@@ -767,6 +1101,122 @@ impl Queue {
             along: 0,
         })
     }
+}
+
+/// One tracked I/O submission queue.
+#[derive(Clone, Copy, Debug)]
+struct IoSq {
+    base: PhysAddr,
+    entries: u16,
+    cqid: u16,
+    along: u16,
+}
+
+/// One tracked I/O completion queue.
+#[derive(Clone, Copy, Debug)]
+struct IoCq {
+    base: PhysAddr,
+    entries: u16,
+    head: u16,
+    phase: bool,
+}
+
+/// Reads (`write == false`) or writes (`write == true`) `buf.len()` bytes at
+/// `byte_off` inside an `NVMe` PRP transfer (`prp1`, `prp2`, `total_bytes`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PRP transfer geometry plus read/write direction"
+)]
+fn prp_rw(
+    physical: &Physical,
+    translator: Translator,
+    prp1: PhysAddr,
+    prp2: PhysAddr,
+    total_bytes: u64,
+    byte_off: u64,
+    buf: &mut [u8],
+    write: bool,
+) -> bool {
+    let first_off = prp1.as_u64() & (PAGE - 1);
+    let first_len = PAGE - first_off;
+    let mut done = 0usize;
+
+    while done < buf.len() {
+        let cur = byte_off + done as u64;
+        let (page_iova, in_page) = if cur < first_len {
+            (prp1.as_u64() & !(PAGE - 1), first_off + cur)
+        } else {
+            let after_first = cur - first_len;
+            let page_idx = after_first / PAGE;
+            let in_page = after_first % PAGE;
+            let rem_after_first = total_bytes.saturating_sub(first_len);
+            let page_iova = if rem_after_first <= PAGE {
+                if page_idx != 0 {
+                    return false;
+                }
+                prp2.as_u64() & !(PAGE - 1)
+            } else {
+                let Some(entry_iova) = prp_list_entry(physical, translator, prp2, page_idx) else {
+                    return false;
+                };
+                entry_iova & !(PAGE - 1)
+            };
+            (page_iova, in_page)
+        };
+
+        let chunk = usize::try_from(PAGE - in_page)
+            .unwrap_or(0)
+            .min(buf.len() - done);
+        let Some(gpa) = translator.translate(physical, page_iova + in_page) else {
+            return false;
+        };
+        let res = if write {
+            physical.write(gpa, &buf[done..done + chunk]).map(|_| ())
+        } else {
+            physical.read(gpa, &mut buf[done..done + chunk])
+        };
+        if res.is_err() {
+            return false;
+        }
+        done += chunk;
+    }
+    true
+}
+
+/// Resolves the `page_idx`-th entry (0-based) from an `NVMe` PRP list rooted
+/// at `list_iova`, following chained list pages when needed.
+fn prp_list_entry(
+    physical: &Physical,
+    translator: Translator,
+    list_iova: PhysAddr,
+    mut page_idx: u64,
+) -> Option<u64> {
+    let mut list_addr = list_iova.as_u64();
+    for _ in 0..8 {
+        let entries_here = (PAGE - (list_addr & (PAGE - 1))) / 8;
+        if entries_here == 0 {
+            return None;
+        }
+        if page_idx + 1 < entries_here || (page_idx + 1 == entries_here && entries_here == 1) {
+            let gpa = translator.translate(physical, list_addr + page_idx * 8)?;
+            let mut raw = [0u8; 8];
+            physical.read(gpa, &mut raw).ok()?;
+            return Some(u64::from_le_bytes(raw));
+        }
+        // Last entry in a multi-entry PRP list page is either the final page
+        // or a chain pointer to the next PRP list page.
+        let last_off = (entries_here - 1) * 8;
+        let gpa = translator.translate(physical, list_addr + last_off)?;
+        let mut raw = [0u8; 8];
+        physical.read(gpa, &mut raw).ok()?;
+        let val = u64::from_le_bytes(raw);
+        if page_idx == entries_here - 1 {
+            return Some(val);
+        }
+        list_addr = val;
+        page_idx -= entries_here - 1;
+    }
+    None
 }
 
 /// An identify command awaiting its answer.

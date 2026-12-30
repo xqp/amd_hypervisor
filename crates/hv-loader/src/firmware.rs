@@ -34,7 +34,7 @@ use uefi::{
         device_path::{DevicePath, DevicePathNodeEnum, build, media::PartitionSignature},
         loaded_image::LoadedImage,
         media::{
-            file::{File, FileAttribute, FileMode, RegularFile},
+            file::{File, FileAttribute, FileInfo, FileMode, RegularFile},
             fs::SimpleFileSystem,
         },
     },
@@ -58,6 +58,9 @@ const IMAGE_PATH: &uefi::CStr16 = cstr16!("\\pulzar.efi");
 
 /// Path of the boot menu's choices on the boot volume, beside the image.
 const SETTINGS_PATH: &uefi::CStr16 = cstr16!("\\pulzar.cfg");
+
+/// Path of the TPM's saved NV memory on the boot volume, beside the image.
+const NV_PATH: &uefi::CStr16 = cstr16!("\\pulzar.nv");
 
 /// Bytes of that file that are read. It takes a couple of hundred.
 const SETTINGS_BYTES: usize = 4096;
@@ -245,6 +248,98 @@ pub fn write_settings(saved: &Saved) -> Result<(), LoaderError> {
     file.write(saved.to_string().as_bytes())
         .context("write the boot menu's settings")?;
     file.flush().context("keep the boot menu's settings")
+}
+
+/// Reads the TPM's saved NV memory from `\pulzar.nv` into a reserved run of
+/// pages, and answers where it is and how large.
+///
+/// Nothing where there is no such file: the first boot, before the guest has
+/// ever saved any, and every boot of an image built without the TPM. A file
+/// that cannot be read, or whose pages firmware will not reserve, is nothing
+/// too, logged — the TPM is then manufactured afresh rather than the boot
+/// refused, which is what a machine without saved state does anyway.
+///
+/// The region is [`MemoryType::RESERVED`], as the chunk is and for the same
+/// reason: it survives the loader being unloaded and `ExitBootServices`, and
+/// nothing later reclaims it, so the hypervisor reaches the bytes through its
+/// own map of RAM long after. The bytes are written through firmware's identity
+/// map, under which the physical base is the pointer.
+pub fn load_nv() -> Option<(PhysAddr, u64)> {
+    let mut volume = boot::get_image_file_system(boot::image_handle())
+        .map_err(|error| warn!("loader: the TPM's saved NV memory volume would not open ({error})"))
+        .ok()?;
+    let mut root = volume.open_volume().ok()?;
+    let handle = match root.open(NV_PATH, FileMode::Read, FileAttribute::empty()) {
+        Ok(handle) => handle,
+        Err(error) if error.status() == Status::NOT_FOUND => return None,
+        Err(error) => {
+            warn!(
+                "loader: the TPM's saved NV memory would not open ({error}); the TPM starts fresh"
+            );
+            return None;
+        }
+    };
+    let mut file = handle.into_regular_file()?;
+    let size = nv_size(&mut file)?;
+    if size == 0 {
+        return None;
+    }
+    let pages = as_usize(wide(size).div_ceil(paging::chunk::FRAME_SIZE));
+    let base = boot::allocate_pages(AllocateType::AnyPages, MemoryType::RESERVED, pages)
+        .or_else(|_| {
+            boot::allocate_pages(AllocateType::AnyPages, MemoryType::RUNTIME_SERVICES_DATA, pages)
+        })
+        .map_err(|error| {
+            warn!("loader: the TPM's saved NV memory would not fit a reservation ({error}); the TPM starts fresh");
+        })
+        .ok()?;
+    // SAFETY: `allocate_pages` just handed out `pages` whole pages at `base`,
+    // owned by nothing else, and firmware's identity map makes the physical
+    // base a writable pointer. The buffer is `pages * FRAME_SIZE` bytes, which
+    // is at least `size`.
+    let buffer = unsafe {
+        core::slice::from_raw_parts_mut(base.as_ptr(), pages * as_usize(paging::chunk::FRAME_SIZE))
+    };
+    let mut read = 0;
+    while read < size {
+        match file.read(&mut buffer[read..size]) {
+            Ok(0) => break,
+            Ok(got) => read += got,
+            Err(error) => {
+                warn!(
+                    "loader: the TPM's saved NV memory would not read ({error}); the TPM starts fresh"
+                );
+                return None;
+            }
+        }
+    }
+    if read != size {
+        warn!(
+            "loader: the TPM's saved NV memory was shorter than its size says; the TPM starts fresh"
+        );
+        return None;
+    }
+    Some((PhysAddr::new(wide(base.addr().get())), wide(size)))
+}
+
+/// How many bytes a file is, from the information firmware keeps on it.
+///
+/// Nothing where firmware will not say, logged: the file is then left unread.
+fn nv_size(file: &mut RegularFile) -> Option<usize> {
+    let mut info = alloc::vec![0u8; 512];
+    loop {
+        match file.get_info::<FileInfo>(&mut info) {
+            Ok(info) => break as_usize(info.file_size()),
+            Err(error) if error.status() == Status::BUFFER_TOO_SMALL => {
+                info.resize(error.data().unwrap_or(info.len() * 2), 0);
+            }
+            Err(error) => {
+                warn!("loader: the TPM's saved NV memory size is unknown ({error}); the TPM starts fresh");
+                return None;
+            }
+        }
+    }
+    .into()
 }
 
 /// Whether `volume` contains the image of a guest of `kind`.

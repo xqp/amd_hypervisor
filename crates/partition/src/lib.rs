@@ -309,6 +309,27 @@ impl Partition {
         Ok(self.npt.barrier(change)?)
     }
 
+    /// Stops trapping a region that [`Partition::interpose`] recorded, giving
+    /// the hardware's own answer for it back to the guest: the region is
+    /// forgotten, so its next access faults once more and is refilled with its
+    /// underlying description — for a device BAR, pass-through to the hardware.
+    ///
+    /// For a trap whose one-time purpose is served — a value spoofed into a
+    /// register the guest has since cached in RAM — this ends the per-access
+    /// exits the trap costs, which on a hot MMIO page (a GPU doorbell rung
+    /// under load) is the difference between native and badly throttled. Any
+    /// device still registered for the region is simply never consulted again.
+    ///
+    /// # Errors
+    ///
+    /// [`PartitionError::Npt`] if no region was recorded at exactly this range,
+    /// the range is not a whole number of pages on a page boundary, or a
+    /// processor could not be made to leave the guest to discharge the change.
+    pub fn reveal(&self, gpa: PhysAddr, bytes: u64) -> Result<(), PartitionError> {
+        let change = self.npt.release(gpa, bytes)?;
+        self.barrier(change)
+    }
+
     /// The region something other than the hardware answers for that a guest
     /// physical address is in, or `None` if the hardware answers for it.
     ///

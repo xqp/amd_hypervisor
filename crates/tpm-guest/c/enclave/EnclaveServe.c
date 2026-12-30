@@ -13,6 +13,7 @@
 #include <Ipp/IppDispatch.h>
 
 #include "Enclave.h"
+#include "PlatformInternal.h"
 #include "TpmPlatform.h"
 
 // The size of the header of a response: tag, size and code.
@@ -165,6 +166,10 @@ void EnclaveServe(EnclaveMailbox* mailbox,
         {
             case ENCLAVE_REQUEST_INIT:
                 failed = FALSE;
+                // The hypervisor has written the saved block into the TPM's NV
+                // memory itself; this makes the power on resume from it.
+                if(mailbox->restore)
+                    PlatformNvMarkRestoring();
                 status = PowerOn(mailbox, log);
                 break;
             case ENCLAVE_REQUEST_ALLOCATE_PCRS:

@@ -97,6 +97,7 @@ extern crate alloc;
 
 mod command;
 mod controller;
+mod disk_meta;
 mod identify;
 mod regs;
 

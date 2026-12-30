@@ -54,12 +54,16 @@ members = [
     "crates/xtask",
     "tools/apic-dump",
     "tools/debug-dump",
+    "tools/disk-id",
     "tools/hv-log",
+    "tools/hwid-check",
+    "tools/hwid-set",
     "tools/kprobe",
     "tools/mem-bench",
     "tools/mouse",
     "tools/ntos",
     "tools/test-crash",
+    "tools/tpm-nv",
 ]
 
 [workspace.package]

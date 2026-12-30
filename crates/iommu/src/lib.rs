@@ -301,7 +301,11 @@ fn walk_v1(
         let next_level = ((pte >> 9) & 0x7) as u8;
         match next_level {
             0 => {
-                let gpa = (pte & ADDR_MASK) | (iova & (PAGE - 1));
+                // AMD-Vi §2.2.6: `NextLevel = 0` terminates translation at the
+                // current level's page size (`4 KiB` at level 1, `2 MiB` at
+                // level 2, `1 GiB` at level 3, ...).
+                let page_mask = (1_u64 << shift) - 1;
+                let gpa = ((pte & ADDR_MASK) & !page_mask) | (iova & page_mask);
                 return PhysAddr::try_new(gpa).ok();
             }
             NEXT_LEVEL_LARGE => {
@@ -348,6 +352,33 @@ mod tests {
     fn pte_2m(phys_2m_aligned: u64) -> u64 {
         // AMD-Vi §2.2.6: NextLevel = 7, bits 19:12 = 1 (8 ones), bit 20 = 0.
         PTE_PRESENT | (7 << 9) | phys_2m_aligned | 0x000f_f000
+    }
+
+    #[test]
+    fn walks_level2_and_level3_next_level_zero_large_pages() {
+        let l3 = 0x1000_u64;
+        let l2 = 0x2000_u64;
+        let two_mib_iova = 0x0001_5828_3456_u64;
+        let root = dte(3, l3);
+        let l3_idx = (two_mib_iova >> 30) & 0x1ff;
+        let l2_idx = (two_mib_iova >> 21) & 0x1ff;
+
+        let two_mib_gpa = translate_dte(root, 0, two_mib_iova, |addr| match addr.as_u64() {
+            a if a == l3 + l3_idx * 8 => Some(pde(2, l2)),
+            // Level-2 leaf with NextLevel = 0 (2 MiB page at 0x1_5820_0000).
+            a if a == l2 + l2_idx * 8 => Some(PTE_PRESENT | 0x0001_5820_0000),
+            _ => None,
+        });
+        assert_eq!(two_mib_gpa, Some(PhysAddr::new(0x0001_5828_3456)));
+
+        let one_gib_iova = 0x0002_1234_5678_u64;
+        let gib_l3_idx = (one_gib_iova >> 30) & 0x1ff;
+        let one_gib_gpa = translate_dte(root, 0, one_gib_iova, |addr| match addr.as_u64() {
+            // Level-3 leaf with NextLevel = 0 (1 GiB page at 0x2_0000_0000).
+            a if a == l3 + gib_l3_idx * 8 => Some(PTE_PRESENT | 0x0002_0000_0000),
+            _ => None,
+        });
+        assert_eq!(one_gib_gpa, Some(PhysAddr::new(0x0002_1234_5678)));
     }
 
     #[test]

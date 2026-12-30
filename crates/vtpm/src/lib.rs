@@ -40,6 +40,7 @@ mod enclave;
 mod failure;
 mod mailbox;
 mod memory;
+mod nv;
 pub mod schedule;
 mod takeover;
 
@@ -214,6 +215,7 @@ pub unsafe fn start(
     frames: &mut Frames,
     window: DirectMap,
     on: &Vcpu,
+    restore: Option<&[u8]>,
 ) -> Result<&'static Enclave, VtpmError> {
     let rate = clock::source()
         .filter(|source| source.kind() == Kind::Tsc)
@@ -223,9 +225,27 @@ pub unsafe fn start(
     let enclave = ENCLAVE.try_call_once(|| {
         let enclave = Enclave::create(frames, window)?;
         // SAFETY: the caller guarantees what a slice requires.
-        unsafe { enclave.power_on(on, rate) }?;
+        unsafe { enclave.power_on(on, rate, restore) }?;
         Ok::<_, VtpmError>(enclave)
     })?;
     schedule::install(enclave, rate)?;
     Ok(enclave)
+}
+
+/// How many bytes the TPM's NV memory is: the size a block to restore from
+/// must be, and the size [`export_nv`] writes.
+#[must_use]
+pub const fn nv_size() -> usize {
+    nv::SIZE
+}
+
+/// Reads the TPM's NV memory out into `into`, which must be [`nv_size`] bytes,
+/// for the hypervisor to save so the TPM resumes from it after a power cycle.
+///
+/// Answers whether it did: it does not before the TPM is started, nor while it
+/// is running a command, which is when the block changes — so a caller that is
+/// refused reads it again once the TPM is idle.
+#[must_use]
+pub fn export_nv(into: &mut [u8]) -> bool {
+    ENCLAVE.get().is_some_and(|enclave| enclave.export_nv(into))
 }

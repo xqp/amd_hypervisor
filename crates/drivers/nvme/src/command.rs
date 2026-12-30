@@ -15,9 +15,17 @@ pub(crate) const SUBMISSION: u64 = 64;
 /// How many bytes one completion queue entry is.
 pub(crate) const COMPLETION: u64 = 16;
 
-/// The opcode of an identify command, the one admin command this driver
-/// answers for.
+/// The opcode of an identify command.
 const IDENTIFY: u8 = 0x06;
+
+/// Admin opcodes that create or delete I/O queues (`NVMe` 2.0 §5.3–§5.6).
+const DELETE_IO_SQ: u8 = 0x00;
+const CREATE_IO_SQ: u8 = 0x01;
+const DELETE_IO_CQ: u8 = 0x04;
+const CREATE_IO_CQ: u8 = 0x05;
+
+/// NVM I/O Read command opcode (`NVMe` NVM Command Set §3.2.4).
+const NVM_READ: u8 = 0x02;
 
 /// The identify value asking for the controller itself (CNS 0x01).
 const CONTROLLER: u8 = 0x01;
@@ -57,6 +65,9 @@ const SECOND_REGION: usize = 32;
 /// for.
 const COMMAND_WORDS: usize = 40;
 
+/// Where a completion's submission queue identifier is (DW2 bits 31:16).
+const SQID: usize = 10;
+
 /// Where a completion's command identifier is, in dwords two's upper half
 /// and three's lower: the completion names what it answers, above the
 /// submission queue position it reports and below its status.
@@ -79,8 +90,53 @@ const NOT_SUCCESS: u16 = 0x3ffe;
 pub(crate) enum Admin {
     /// An identify whose response this driver will answer for.
     Identify(Identify),
+    /// Creating a physically contiguous I/O completion queue.
+    CreateIoCq {
+        /// Queue identifier (`1..=65535`).
+        qid: u16,
+        /// Number of entries in the queue.
+        entries: u16,
+        /// Base DMA address (`PRP1`).
+        base: PhysAddr,
+    },
+    /// Creating a physically contiguous I/O submission queue.
+    CreateIoSq {
+        /// Queue identifier (`1..=65535`).
+        qid: u16,
+        /// Number of entries in the queue.
+        entries: u16,
+        /// Associated completion queue identifier.
+        cqid: u16,
+        /// Base DMA address (`PRP1`).
+        base: PhysAddr,
+    },
+    /// Deleting an I/O submission queue.
+    DeleteIoSq {
+        /// Queue identifier.
+        qid: u16,
+    },
+    /// Deleting an I/O completion queue.
+    DeleteIoCq {
+        /// Queue identifier.
+        qid: u16,
+    },
     /// Anything else, which passes through without a second look.
     Through,
+}
+
+/// Decoded NVM I/O Read submission (`opcode = 0x02`, PRP transfer).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IoRead {
+    /// Command identifier.
+    pub cid: u16,
+    /// Starting logical block address (`CDW10 | CDW11 << 32`).
+    pub slba: u64,
+    /// Number of logical blocks (`(CDW12 & 0xFFFF) + 1`).
+    pub nlb: u32,
+    /// First physical region pointer.
+    pub prp1: PhysAddr,
+    /// Second physical region pointer (second page or PRP list pointer).
+    pub prp2: PhysAddr,
 }
 
 /// What an identify command asks for.
@@ -110,9 +166,11 @@ pub(crate) struct Identify {
     pub prp2: PhysAddr,
 }
 
-/// What one admin completion says, as far as this driver cares.
+/// What one completion queue entry says, as far as this driver cares.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Completion {
+    /// Which submission queue the completed command came from.
+    pub sqid: u16,
     /// Which command completed.
     pub cid: u16,
     /// The entry's phase tag: whether the hardware wrote it in the round the
@@ -126,40 +184,111 @@ pub(crate) struct Completion {
 /// Decodes one admin submission queue entry.
 #[must_use]
 pub(crate) fn admin(entry: &[u8; 64]) -> Admin {
-    if entry[0] != IDENTIFY || entry[1] & PSDT != 0 {
+    let opcode = entry[0];
+    if entry[1] & PSDT != 0 {
         return Admin::Through;
     }
-    let what = match entry[COMMAND_WORDS] {
-        CONTROLLER => Identified::Controller,
-        NAMESPACE | ALLOCATED_NAMESPACE => Identified::Namespace,
-        NAMESPACE_DESCRIPTORS => Identified::NamespaceDescriptors,
-        // The other things an identify can ask for — namespace lists,
-        // secondary controllers, power-state descriptors — carry nothing this
-        // driver replaces, and pass through like any other command.
-        _ => return Admin::Through,
-    };
-    // A physical region pointer the guest built out of an address the
-    // machine cannot hold is a command the hardware will fail anyway; this
-    // driver lets it, rather than tracking a response nowhere.
-    let (Ok(prp1), Ok(prp2)) = (
-        PhysAddr::try_new(quad(entry, FIRST_REGION)),
-        PhysAddr::try_new(quad(entry, SECOND_REGION)),
-    ) else {
-        return Admin::Through;
-    };
-    Admin::Identify(Identify {
+    match opcode {
+        IDENTIFY => {
+            let what = match entry[COMMAND_WORDS] {
+                CONTROLLER => Identified::Controller,
+                NAMESPACE | ALLOCATED_NAMESPACE => Identified::Namespace,
+                NAMESPACE_DESCRIPTORS => Identified::NamespaceDescriptors,
+                _ => return Admin::Through,
+            };
+            let (Ok(prp1), Ok(prp2)) = (
+                PhysAddr::try_new(quad(entry, FIRST_REGION)),
+                PhysAddr::try_new(quad(entry, SECOND_REGION)),
+            ) else {
+                return Admin::Through;
+            };
+            Admin::Identify(Identify {
+                cid: word(entry, COMMAND),
+                what,
+                prp1,
+                prp2,
+            })
+        }
+        CREATE_IO_CQ => {
+            let cdw10 = dword(entry, COMMAND_WORDS);
+            let cdw11 = dword(entry, COMMAND_WORDS + 4);
+            let qid = (cdw10 & 0xffff) as u16;
+            let entries = ((cdw10 >> 16) as u16).saturating_add(1);
+            let physically_contiguous = (cdw11 & 1) != 0;
+            if qid == 0 || !physically_contiguous {
+                return Admin::Through;
+            }
+            let Ok(base) = PhysAddr::try_new(quad(entry, FIRST_REGION) & !0xfff) else {
+                return Admin::Through;
+            };
+            Admin::CreateIoCq { qid, entries, base }
+        }
+        CREATE_IO_SQ => {
+            let cdw10 = dword(entry, COMMAND_WORDS);
+            let cdw11 = dword(entry, COMMAND_WORDS + 4);
+            let qid = (cdw10 & 0xffff) as u16;
+            let entries = ((cdw10 >> 16) as u16).saturating_add(1);
+            let cqid = (cdw11 >> 16) as u16;
+            let physically_contiguous = (cdw11 & 1) != 0;
+            if qid == 0 || cqid == 0 || !physically_contiguous {
+                return Admin::Through;
+            }
+            let Ok(base) = PhysAddr::try_new(quad(entry, FIRST_REGION) & !0xfff) else {
+                return Admin::Through;
+            };
+            Admin::CreateIoSq {
+                qid,
+                entries,
+                cqid,
+                base,
+            }
+        }
+        DELETE_IO_SQ => {
+            let qid = (dword(entry, COMMAND_WORDS) & 0xffff) as u16;
+            if qid == 0 {
+                Admin::Through
+            } else {
+                Admin::DeleteIoSq { qid }
+            }
+        }
+        DELETE_IO_CQ => {
+            let qid = (dword(entry, COMMAND_WORDS) & 0xffff) as u16;
+            if qid == 0 {
+                Admin::Through
+            } else {
+                Admin::DeleteIoCq { qid }
+            }
+        }
+        _ => Admin::Through,
+    }
+}
+
+/// Decodes one NVM I/O submission queue entry if it is a PRP-based Read
+/// (`opcode = 0x02`).
+#[must_use]
+pub(crate) fn io_read(entry: &[u8; 64]) -> Option<IoRead> {
+    if entry[0] != NVM_READ || entry[1] & PSDT != 0 {
+        return None;
+    }
+    let prp1 = PhysAddr::try_new(quad(entry, FIRST_REGION)).ok()?;
+    let prp2 = PhysAddr::try_new(quad(entry, SECOND_REGION)).unwrap_or_else(|_| PhysAddr::zero());
+    let slba = quad(entry, COMMAND_WORDS);
+    let nlb = (dword(entry, COMMAND_WORDS + 8) & 0xffff) + 1;
+    Some(IoRead {
         cid: word(entry, COMMAND),
-        what,
+        slba,
+        nlb,
         prp1,
         prp2,
     })
 }
 
-/// Decodes one admin completion queue entry.
+/// Decodes one completion queue entry.
 #[must_use]
 pub(crate) fn completion(entry: &[u8; 16]) -> Completion {
     let status = word(entry, STATUS);
     Completion {
+        sqid: word(entry, SQID),
         cid: word(entry, ANSWERED),
         phase: status & PHASE != 0,
         succeeded: status & NOT_SUCCESS == 0,
@@ -173,6 +302,11 @@ fn quad(entry: &[u8], at: usize) -> u64 {
         value |= u64::from(entry[at + position]) << (8 * position);
     }
     value
+}
+
+/// The four bytes at `at`, least significant first.
+fn dword(entry: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([entry[at], entry[at + 1], entry[at + 2], entry[at + 3]])
 }
 
 /// The two bytes at `at`, least significant first.

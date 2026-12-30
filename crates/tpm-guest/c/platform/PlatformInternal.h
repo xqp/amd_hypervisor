@@ -15,6 +15,27 @@ extern TpmPlatformSources PlatformSources;
 // Erases the memory the TPM keeps its state in, as a power cycle does.
 void PlatformNvErase(void);
 
+// Copies the whole block of NV memory out, for the hypervisor to save across a
+// power cycle. 'size' must be the size of the block. Returns whether it did.
+int PlatformNvExport(void* data, unsigned int size);
+
+// Writes a saved block of NV memory in and records that the next power on is to
+// resume from it rather than manufacture the TPM afresh. 'size' must be the size
+// of the block. Returns whether it did.
+int PlatformNvImport(const void* data, unsigned int size);
+
+// Records that the next power on is to resume from the block as it stands, for
+// the hypervisor that has written the block's memory itself.
+void PlatformNvMarkRestoring(void);
+
+// Whether the next power on is to resume from the block rather than erase it and
+// manufacture the TPM afresh.
+int PlatformNvRestoring(void);
+
+// Forgets that a power on is to resume. Power on calls it once it has taken the
+// block up, so a later one manufactures afresh unless it is marked again.
+void PlatformNvClearRestoring(void);
+
 // Starts the TPM's clock at zero, as a power cycle does, and records that the
 // clock was reset and stopped.
 void PlatformClockReset(void);

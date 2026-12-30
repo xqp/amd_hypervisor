@@ -93,6 +93,67 @@ pub(crate) const FUSE_OPT_PDI_0: u64 = 0x344;
 /// of the 64-bit Per-Device Identifier used to derive the GPU UUID).
 pub(crate) const FUSE_OPT_PDI_1: u64 = 0x348;
 
+/// Page-aligned base of the `NV_PMGR` DP-AUX register block in BAR0 on
+/// Maxwell through Ada Lovelace GPUs (`0x0000_d000..0x0000_e000`).
+///
+/// All eight `DisplayPort` AUX channels (`0..8`, stride `0x50`) live inside
+/// this single 4 KiB page at offsets `0x930..0xbb0`. Trapping this page lets
+/// the hypervisor intercept I2C-over-AUX EDID reads (slave address `0x50`)
+/// without touching rendering or command-queue hot paths.
+pub(crate) const PMGR_AUX_PAGE: u64 = 0x0000_d000;
+
+/// Number of DP-AUX channels present in the `NV_PMGR` block.
+pub(crate) const DP_AUX_CHANNELS: usize = 8;
+
+/// Offset of channel 0 (`NV_PMGR_DP_AUXDATA_WRITE_W0(0)`) within
+/// [`PMGR_AUX_PAGE`] (`BAR0 + 0x00d930`).
+pub(crate) const DP_AUX_BASE_OFFSET: u64 = 0x930;
+
+/// Byte stride between consecutive DP-AUX channels (`0x50`).
+pub(crate) const DP_AUX_STRIDE: u64 = 0x50;
+
+/// Register offset of `AUXDATA_WRITE_W0` within one DP-AUX channel.
+pub(crate) const DP_AUX_WRITE_W0: u64 = 0x00;
+
+/// Register offset of `AUXDATA_READ_W0` within one DP-AUX channel.
+pub(crate) const DP_AUX_READ_W0: u64 = 0x10;
+
+/// Register offset of `AUXADDR` within one DP-AUX channel (`0x00d950 +
+/// ch*0x50`).
+pub(crate) const DP_AUX_ADDR: u64 = 0x20;
+
+/// Register offset of `AUXCTL` within one DP-AUX channel (`0x00d954 +
+/// ch*0x50`).
+pub(crate) const DP_AUX_CTL: u64 = 0x24;
+
+/// Register offset of `AUXSTAT` within one DP-AUX channel (`0x00d958 +
+/// ch*0x50`).
+pub(crate) const DP_AUX_STAT: u64 = 0x28;
+
+/// Number of `NV_PMGR` I2C master ports inside [`PMGR_AUX_PAGE`] (`0..10`,
+/// offsets `0x004..0x144`, stride `0x20`).
+pub(crate) const I2C_PORTS: usize = 10;
+
+/// Offset of I2C port 0 (`NV_PMGR_I2C_CNTL(0)`) within [`PMGR_AUX_PAGE`]
+/// (`BAR0 + 0x00d004`).
+pub(crate) const I2C_BASE_OFFSET: u64 = 0x004;
+
+/// Byte stride between consecutive `NV_PMGR` I2C ports (`0x20`).
+pub(crate) const I2C_STRIDE: u64 = 0x20;
+
+/// Register offset of `I2C_CNTL` within one I2C port (`0x00d004 + port*0x20`).
+pub(crate) const I2C_CNTL: u64 = 0x00;
+
+/// Register offset of `I2C_ADDR` within one I2C port (`0x00d008 + port*0x20`).
+pub(crate) const I2C_ADDR: u64 = 0x04;
+
+/// Register offset of `I2C_DATA` within one I2C port (`0x00d010 + port*0x20`).
+pub(crate) const I2C_DATA: u64 = 0x0c;
+
+/// Register offset of `I2C_OVERRIDE` (bit-bang SCL/SDA) within one I2C port
+/// (`0x00d014 + port*0x20`).
+pub(crate) const I2C_OVERRIDE: u64 = 0x10;
+
 /// Minimum BAR0 extent required to cover both the GSP register page and the
 /// `NV_FUSE` page.
 pub(crate) const MIN_BAR0_EXTENT: u64 = FUSE_PAGE + PAGE;

@@ -96,14 +96,16 @@ pub fn link(mut build: cc::Build, own: &Path, library: &Path, out: &Path) {
     );
 
     let file = fs::read(&executable).expect("the linker wrote the image");
-    let (entry, sections) = sections(&file, &directory);
-    fs::write(out.join("image.rs"), module(entry, &sections))
+    let (entry, sections, nv) = sections(&file, &directory);
+    let nv = nv.expect("the image has a .tpmnv section for the TPM's NV memory");
+    fs::write(out.join("image.rs"), module(entry, &sections, nv))
         .expect("the output directory is writable");
 }
 
-/// The image's entry point and its sections, whose bytes are written into
-/// `directory`.
-fn sections(file: &[u8], directory: &Path) -> (u64, Vec<Section>) {
+/// The image's entry point, its sections, whose bytes are written into
+/// `directory`, and where the TPM's NV memory is — the `.tpmnv` section's
+/// address and size — if the image has one.
+fn sections(file: &[u8], directory: &Path) -> (u64, Vec<Section>, Option<(u64, u64)>) {
     let image = PeFile64::parse(file).expect("the linker wrote a PE image");
     let headers = image.nt_headers();
     let optional = headers.optional_header();
@@ -126,6 +128,7 @@ fn sections(file: &[u8], directory: &Path) -> (u64, Vec<Section>) {
     let entry = base + u64::from(optional.address_of_entry_point.get(LittleEndian));
 
     let mut end = base;
+    let mut nv = None;
     let sections = image
         .section_table()
         .iter()
@@ -156,6 +159,13 @@ fn sections(file: &[u8], directory: &Path) -> (u64, Vec<Section>) {
             let size = u64::from(section.virtual_size.get(LittleEndian));
             assert!(address >= end, "section {name} overlaps the one before it");
             end = address + size;
+            if name == ".tpmnv" {
+                assert!(
+                    matches!(access, Access::Write),
+                    "the .tpmnv section is not writable, which the TPM's NV memory must be"
+                );
+                nv = Some((address, size));
+            }
             let data = section
                 .pe_data(file)
                 .expect("a section's bytes are in the file");
@@ -178,11 +188,11 @@ fn sections(file: &[u8], directory: &Path) -> (u64, Vec<Section>) {
         end <= MAPPED_END,
         "the image ends at {end:#x}, past what the enclave maps"
     );
-    (entry, sections)
+    (entry, sections, nv)
 }
 
 /// The module that describes the image.
-fn module(entry: u64, sections: &[Section]) -> String {
+fn module(entry: u64, sections: &[Section], nv: (u64, u64)) -> String {
     let mut text = format!(
         "/// Where the enclave starts: the image's entry point, which makes the stack\n\
          /// and answers the mailbox from then on.\n\
@@ -208,5 +218,15 @@ fn module(entry: u64, sections: &[Section]) -> String {
         .expect("writing to a string cannot fail");
     }
     text.push_str("];\n");
+    writeln!(
+        text,
+        "/// Where the TPM keeps its state: the `.tpmnv` section, which the hypervisor\n\
+         /// reads out to save and writes back to restore across a power cycle. Its size\n\
+         /// is the block the TPM's `NV_MEMORY_SIZE` asks for.\n\
+         pub const NV: crate::Region = crate::Region {{ base: {}, size: {} }};",
+        hex(nv.0),
+        hex(nv.1)
+    )
+    .expect("writing to a string cannot fail");
     text
 }

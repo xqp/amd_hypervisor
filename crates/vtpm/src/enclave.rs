@@ -53,7 +53,7 @@ use vcpu::{
 };
 use x86_64::PhysAddr;
 
-use crate::{Memory, VtpmError, block, mailbox::Mailbox};
+use crate::{Memory, VtpmError, block, mailbox::Mailbox, nv::Nv};
 
 /// The TPM's guest, ready to run.
 #[derive(Debug)]
@@ -62,6 +62,9 @@ pub struct Enclave {
     running: Mutex<Running>,
     /// The mailbox the guest is talked to through.
     mailbox: Mailbox,
+    /// The TPM's NV memory, which the hypervisor reads out to save and writes
+    /// back to restore across a power cycle.
+    nv: Nv,
     /// The guest's memory, whose window is described once the interface it
     /// shows is presented.
     memory: Mutex<Memory>,
@@ -160,6 +163,7 @@ impl Enclave {
                 own,
             }),
             mailbox: Mailbox::at(window, memory.mailbox())?,
+            nv: Nv::at(window, memory.nv())?,
             memory: Mutex::new(memory),
             generation,
             fault: Once::new(),
@@ -212,9 +216,14 @@ impl Enclave {
         self.failed.load(Ordering::Acquire)
     }
 
-    /// Powers the guest's TPM on, as a TPM just manufactured that keeps its
-    /// time by a counter of `ticks_per_second`, running the guest on the
-    /// processor `on` runs on until it has answered.
+    /// Powers the guest's TPM on, keeping its time by a counter of
+    /// `ticks_per_second`, running the guest on the processor `on` runs on
+    /// until it has answered.
+    ///
+    /// With `restore` — a block of the TPM's NV memory the hypervisor saved,
+    /// of [`nv::SIZE`](crate::nv::SIZE) bytes — the TPM resumes from it,
+    /// keeping the state it held before, if the block is the right size;
+    /// otherwise, and without `restore`, the TPM is manufactured afresh.
     ///
     /// For a guest that has not run yet, which nothing else can be running.
     ///
@@ -232,13 +241,28 @@ impl Enclave {
         &self,
         on: &Vcpu,
         ticks_per_second: u64,
+        restore: Option<&[u8]>,
     ) -> Result<(), VtpmError> {
-        let sequence = self.mailbox.init(ticks_per_second);
+        let restoring = restore.is_some_and(|block| self.nv.import(block));
+        let sequence = self.mailbox.init(ticks_per_second, restoring);
         // SAFETY: the caller guarantees what a slice requires.
         match unsafe { self.answer(on, sequence) }? {
             TPM_RC_SUCCESS => Ok(()),
             code => Err(VtpmError::PowerOn { code }),
         }
+    }
+
+    /// Reads the TPM's NV memory out into `into`, which must be
+    /// [`nv::SIZE`](crate::nv::SIZE) bytes, for the hypervisor to save. Answers
+    /// whether it did: it does not while the guest is running a command, which
+    /// is when the block changes, so the caller reads it again once it is idle.
+    pub fn export_nv(&self, into: &mut [u8]) -> bool {
+        // Reading the block while a slice writes it would tear it; the running
+        // lock is held by any slice, so taking it keeps the block still.
+        let Some(_running) = self.running.try_lock() else {
+            return false;
+        };
+        self.nv.export(into)
     }
 
     /// Asks the guest for `request`, one of

@@ -192,6 +192,24 @@ impl Response {
         self.replaced(physical, translator, EUI64, &eui64_replaced, "EUI64");
     }
 
+    /// Reads the active LBA format's `LBADS` (log2 of logical block size in
+    /// bytes, e.g. `9` for 512 B or `12` for 4096 B) from an Identify
+    /// Namespace response.
+    #[must_use]
+    pub(crate) fn namespace_lba_shift(
+        &self,
+        physical: &Physical,
+        translator: Translator,
+    ) -> Option<u8> {
+        let flbas = self.field::<1>(physical, translator, 26).ok()?[0];
+        let fmt_idx = u64::from(flbas & 0x0f);
+        let lbaf = self
+            .field::<4>(physical, translator, 128 + fmt_idx * 4)
+            .ok()?;
+        let shift = lbaf[2];
+        (9..=12).contains(&shift).then_some(shift)
+    }
+
     /// Walks a `CNS = 0x03` namespace identification descriptor list and
     /// replaces every EUI-64, NGUID, and UUID descriptor in place.
     pub(crate) fn namespace_descriptors(&self, physical: &Physical, translator: Translator) {

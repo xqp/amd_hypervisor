@@ -35,6 +35,7 @@
 extern crate alloc;
 
 mod controller;
+mod edid;
 pub mod protocol;
 mod regs;
 pub mod uuid;
@@ -74,22 +75,11 @@ pub fn adopt(partition: &'static Partition) -> Result<(), NvidiaError> {
     let (controllers, owed) = paging::with(|space| {
         let mut controllers = Vec::new();
         let mut owed = Change::None;
-        let mut iommu_cache: Option<(pci::Segment, Option<&'static iommu::Iommu>)> = None;
         for function in topology.functions().iter().filter(|function| {
             function.vendor() == regs::VENDOR_NVIDIA
                 && function.class().base() == regs::CLASS_DISPLAY
         }) {
-            let segment = function.address().segment();
-            let unit = match iommu_cache {
-                Some((cached, found)) if cached == segment => found,
-                _ => {
-                    let found = iommu::Iommu::discover(space, topology, segment);
-                    iommu_cache = Some((segment, found));
-                    found
-                }
-            };
-            let translator = iommu::Translator::new(unit, function.address());
-            let controller = match Controller::take(partition, space, function, translator) {
+            let controller = match Controller::take(partition, space, function) {
                 Ok(controller) => controller,
                 Err(error) => {
                     warn!("nvidia: {} was left alone: {error}", function.address());

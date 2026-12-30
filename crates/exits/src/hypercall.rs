@@ -63,7 +63,8 @@ use hypercall::{
     NestedFormat, NestedGuest, NestedPresent, NestedSlot, NtosDump, NtosLayout, NtosLevel,
     NtosPresent, NtosProcess, NtosTracking, PAGE_BYTES, PHYSICAL_ENTRIES, Present, Real, RealFlags,
     Request, SOURCES, SPARSE_CODES, STATUSES, SlotFlags, SourceState, SparseCount, Startup, Status,
-    Time, TimeFlags, TimerMode, UNKNOWN, VtpmDump, VtpmPresent, Wire, XhciDump, XhciList,
+    Time, TimeFlags, TimerMode, UNKNOWN, VtpmDump, VtpmNv, VtpmNvPresent, VtpmPresent, Wire,
+    XhciDump, XhciList,
 };
 use log::trace;
 use memory::{Linear, NestedTables, Viewed, Written};
@@ -187,6 +188,7 @@ fn serve(
         Command::NESTED_DUMP => nested_dump(vcpu, partition, tables, sources.nested, request),
         Command::MACHINE_DUMP => machine_dump(vcpu, partition, tables, sources, request),
         Command::VTPM_DUMP => vtpm_dump(vcpu, partition, tables, request),
+        Command::VTPM_NV_READ => vtpm_nv_read(vcpu, partition, tables, request),
         Command::XHCI_ENUMERATE => xhci_enumerate(vcpu, partition, tables, request),
         Command::XHCI_INJECT => xhci_inject(vcpu, partition, tables, request),
         Command::XHCI_DUMP => xhci_dump(vcpu, partition, tables, request),
@@ -1047,6 +1049,41 @@ fn vtpm_dump(
                 }
             }
             buffer.section(offset_of!(VtpmDump, header), header.wire())
+        },
+    )
+}
+
+/// Writes the TPM's NV memory into the buffer the guest named, for a tool to
+/// save so the TPM resumes from it after a power cycle.
+///
+/// The block is read before the guest's memory is reached, as every dump is. It
+/// is present only where the TPM was idle to read it unchanging; an image
+/// without the TPM, or a TPM busy with a command, writes the header alone, and
+/// the tool asks again.
+fn vtpm_nv_read(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    request: Request,
+) -> Status {
+    let mut block = [0u8; hypercall::VTPM_NV_BYTES];
+    let present = if tpm::read_nv(&mut block) {
+        VtpmNvPresent::BLOCK
+    } else {
+        VtpmNvPresent::empty()
+    };
+    let header = dump_header::<VtpmNv>(vcpu, present);
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<VtpmNv>(),
+        |buffer| {
+            if present.contains(VtpmNvPresent::BLOCK) {
+                buffer.section(offset_of!(VtpmNv, block), &block)?;
+            }
+            buffer.section(offset_of!(VtpmNv, header), header.wire())
         },
     )
 }

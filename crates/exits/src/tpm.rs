@@ -96,6 +96,19 @@ pub(crate) const fn report(_: &mut VtpmDump) -> VtpmPresent {
     VtpmPresent::empty()
 }
 
+/// Reads the TPM's NV memory out into `block`, for a tool to save. Answers
+/// whether it did: it does not while the TPM is running a command.
+#[cfg(feature = "vtpm")]
+pub(crate) fn read_nv(block: &mut [u8]) -> bool {
+    vtpm::export_nv(block)
+}
+
+/// Nothing: there is no TPM of the hypervisor's own, so nothing to save.
+#[cfg(not(feature = "vtpm"))]
+pub(crate) const fn read_nv(_: &mut [u8]) -> bool {
+    false
+}
+
 /// Says whether this processor is running its guest, which is what makes it
 /// one the TPM may ask for a slice of its time — or is held, and may not.
 #[cfg(feature = "vtpm")]

@@ -19,6 +19,13 @@
 .EXAMPLE
     .\scripts\deploy-usb.ps1 -Drive E -Vtpm -WithTools
     Builds with vtpm and also rebuilds & copies hv-log.exe and kprobe.exe to E:.
+
+.EXAMPLE
+    .\scripts\deploy-usb.ps1 -Vtpm -ShutdownTask
+    Builds with vtpm, copies tpm-nv.exe to the stick, and (as admin) installs a
+    Group Policy shutdown script that saves the vTPM's NV memory to <stick>\pulzar.nv
+    on every shutdown, so BitLocker's sealed key survives reboots. Requires an
+    elevated PowerShell.
 #>
 [CmdletBinding()]
 param(
@@ -32,10 +39,111 @@ param(
     [switch]$Xhci,
     [switch]$Overlay,
     [switch]$TrustedGuest,
-    [switch]$WithTools
+    [switch]$PmuPassthrough,
+    [switch]$WithTools,
+    [switch]$ShutdownTask
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Installs a Group Policy machine shutdown script that saves the vTPM's NV memory
+# to <boot volume>\pulzar.nv before Windows powers off. A shutdown script is the
+# one mechanism that runs while the volume is still mounted during shutdown; a
+# scheduled task cannot be relied on to finish before power-off. Needs admin.
+function Install-NvShutdownScript {
+    param(
+        [Parameter(Mandatory)] [string]$Label,
+        [Parameter(Mandatory)] [string]$ToolExe
+    )
+
+    $isAdmin = ([Security.Principal.WindowsPrincipal] `
+        [Security.Principal.WindowsIdentity]::GetCurrent() `
+    ).IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator)
+    if (-not $isAdmin) {
+        throw "-ShutdownTask benoetigt eine administrative PowerShell (Als Administrator ausfuehren)."
+    }
+
+    $gpMachine = Join-Path $env:SystemRoot 'System32\GroupPolicy\Machine'
+    $shutdown = Join-Path $gpMachine 'Scripts\Shutdown'
+    New-Item -ItemType Directory -Force -Path $shutdown | Out-Null
+
+    # The tool and the script that drives it live beside each other in the
+    # Shutdown folder, so the shutdown script runs even when nothing else is on
+    # a path and needs only the stick present to write its output.
+    Copy-Item -Force $ToolExe (Join-Path $shutdown 'pulzar-tpm-nv.exe')
+    $ps1 = @"
+`$ErrorActionPreference = 'SilentlyContinue'
+`$vol = Get-Volume | Where-Object { `$_.FileSystemLabel -eq '$Label' -and `$_.DriveLetter } | Select-Object -First 1
+if (`$vol) {
+    & "`$PSScriptRoot\pulzar-tpm-nv.exe" -o ("{0}:\pulzar.nv" -f `$vol.DriveLetter)
+}
+"@
+    Set-Content -Encoding UTF8 -Path (Join-Path $shutdown 'pulzar-save-nv.ps1') -Value $ps1
+    $cmdLines = @(
+        '@echo off',
+        'powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0pulzar-save-nv.ps1"'
+    )
+    Set-Content -Encoding ASCII -Path (Join-Path $shutdown 'pulzar-save-nv.cmd') -Value $cmdLines
+
+    # scripts.ini lists the shutdown scripts, as Unicode. Add ours if it is not
+    # there already, under the next free index, leaving any others in place.
+    $iniPath = Join-Path $gpMachine 'Scripts\scripts.ini'
+    $lines = if (Test-Path $iniPath) { @(Get-Content -Encoding Unicode $iniPath) } else { @() }
+    $hasOurs = @($lines | Where-Object { $_ -match 'pulzar-save-nv\.cmd' }).Count -gt 0
+    if (-not $hasOurs) {
+        $indices = @($lines | ForEach-Object {
+            if ($_ -match '^\s*(\d+)CmdLine\s*=') { [int]$Matches[1] }
+        })
+        $next = if ($indices.Count -gt 0) { ($indices | Measure-Object -Maximum).Maximum + 1 } else { 0 }
+        if ($lines -notcontains '[Shutdown]') {
+            if ($lines.Count -gt 0) { $lines += '' }
+            $lines += '[Shutdown]'
+        }
+        $lines += "${next}CmdLine=pulzar-save-nv.cmd"
+        $lines += "${next}Parameters="
+        Set-Content -Encoding Unicode -Path $iniPath -Value $lines
+    }
+
+    # gpt.ini records which client-side extensions a refresh must run and a
+    # version it bumps to notice a change. The scripts extension's GUID pair must
+    # be present and the version incremented, or the shutdown script is ignored.
+    $gptPath = Join-Path (Split-Path $gpMachine -Parent) 'gpt.ini'
+    $scriptsCse = '[{42B5FAAE-6536-11D2-AE5A-0000F87571E3}{40B6664F-4972-11D1-A7CA-0000F87571E3}]'
+    $gpt = New-Object System.Collections.Generic.List[string]
+    if (Test-Path $gptPath) {
+        @(Get-Content -Encoding Ascii $gptPath) | ForEach-Object { $gpt.Add($_) }
+    } else {
+        $gpt.Add('[General]'); $gpt.Add('Version=0')
+    }
+    if (-not $gpt.Contains('[General]')) { $gpt.Insert(0, '[General]') }
+
+    $hasCseKey = @($gpt | Where-Object { $_ -match 'gPCMachineExtensionNames=' }).Count -gt 0
+    $hasScriptsGuid = @($gpt | Where-Object {
+        $_ -match [regex]::Escape('{42B5FAAE-6536-11D2-AE5A-0000F87571E3}')
+    }).Count -gt 0
+    if (-not $hasCseKey) {
+        $gpt.Insert($gpt.IndexOf('[General]') + 1, "gPCMachineExtensionNames=$scriptsCse")
+    } elseif (-not $hasScriptsGuid) {
+        for ($i = 0; $i -lt $gpt.Count; $i++) {
+            if ($gpt[$i] -match '^gPCMachineExtensionNames=(.*)$') {
+                $gpt[$i] = "gPCMachineExtensionNames=$scriptsCse$($Matches[1])"
+            }
+        }
+    }
+
+    $hasVersion = $false
+    for ($i = 0; $i -lt $gpt.Count; $i++) {
+        if ($gpt[$i] -match '^Version=(\d+)$') {
+            $gpt[$i] = "Version=$([int]$Matches[1] + 1)"
+            $hasVersion = $true
+        }
+    }
+    if (-not $hasVersion) { $gpt.Add('Version=1') }
+    Set-Content -Encoding Ascii -Path $gptPath -Value $gpt
+
+    Write-Host "==> Shutdown-Skript installiert: speichert vTPM-NV nach <$Label>\pulzar.nv" -ForegroundColor Cyan
+    & gpupdate /target:computer /force | Out-Null
+}
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
@@ -45,6 +153,31 @@ try {
     $llvmBin = 'C:\Program Files\LLVM\bin'
     if ((Test-Path $llvmBin) -and ($env:PATH -notlike "*$llvmBin*")) {
         $env:PATH = "$llvmBin;$env:PATH"
+    }
+
+    # The vtpm image compiles the TPM's C with clang-cl and NASM; make sure both
+    # are reachable so a -Vtpm build does not fail for a missing assembler.
+    if ($Vtpm) {
+        if (-not $env:CC_x86_64_pc_windows_msvc) {
+            $env:CC_x86_64_pc_windows_msvc = 'clang-cl'
+        }
+        $nasm = Get-Command nasm -ErrorAction SilentlyContinue
+        if ($nasm) {
+            if (-not $env:NASM) { $env:NASM = $nasm.Source }
+        } elseif (-not ($env:NASM -and (Test-Path $env:NASM))) {
+            $nasmCandidates = @(
+                (Join-Path $env:LOCALAPPDATA 'bin\NASM\nasm.exe'),
+                'C:\Program Files\NASM\nasm.exe',
+                'C:\Program Files (x86)\NASM\nasm.exe'
+            )
+            $found = $nasmCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if ($found) {
+                $env:NASM = $found
+                $env:PATH = "$(Split-Path $found -Parent);$env:PATH"
+            } else {
+                Write-Warning "NASM nicht gefunden - der -Vtpm-Build braucht es (winget install NASM.NASM)."
+            }
+        }
     }
 
     # Resolve target USB drive letter.
@@ -89,6 +222,7 @@ try {
     if ($Xhci)         { $features.Add('hv-core/xhci') }
     if ($Overlay)      { $features.Add('hv-core/overlay') }
     if ($TrustedGuest) { $features.Add('hv-core/trusted-guest') }
+    if ($PmuPassthrough) { $features.Add('hv-core/pmu-passthrough') }
 
     $profileDir = if ($DebugBuild) { 'debug' } else { 'release' }
     $cargoArgs = New-Object System.Collections.Generic.List[string]
@@ -126,13 +260,30 @@ try {
         (Join-Path $targetRoot 'pulzar.efi')
     )
 
+    $toolsOut = Join-Path $repoRoot 'target\release'
+
+    # tpm-nv saves the vTPM's NV memory so BitLocker's sealed key survives a
+    # reboot; it belongs on the stick whenever the TPM is built in, and the
+    # shutdown script needs it too.
+    $tpmNvSrc = Join-Path $toolsOut 'tpm-nv.exe'
+    if ($Vtpm -or $ShutdownTask -or $WithTools) {
+        Write-Host "==> Baue Guest-Tool (tpm-nv)..." -ForegroundColor Cyan
+        & cargo build --release -p tpm-nv
+        if ($LASTEXITCODE -ne 0) {
+            throw "tpm-nv-Build fehlgeschlagen (Exit-Code $LASTEXITCODE)."
+        }
+        if (Test-Path $tpmNvSrc) {
+            Copy-Item -Force $tpmNvSrc (Join-Path $targetRoot 'tpm-nv.exe')
+            $deployed += (Join-Path $targetRoot 'tpm-nv.exe')
+        }
+    }
+
     if ($WithTools) {
         Write-Host "==> Baue Guest-Tools (hv-log, kprobe)..." -ForegroundColor Cyan
         & cargo build --release -p hv-log -p kprobe-tool
         if ($LASTEXITCODE -ne 0) {
             throw "Tool-Build fehlgeschlagen (Exit-Code $LASTEXITCODE)."
         }
-        $toolsOut = Join-Path $repoRoot 'target\release'
         $hvLogSrc = Join-Path $toolsOut 'hv-log.exe'
         if (Test-Path $hvLogSrc) {
             Copy-Item -Force $hvLogSrc (Join-Path $targetRoot 'hv-log.exe')
@@ -145,6 +296,13 @@ try {
             Copy-Item -Force $kprobeSrc (Join-Path $toolsDir 'kprobe.exe')
             $deployed += (Join-Path $toolsDir 'kprobe.exe')
         }
+    }
+
+    if ($ShutdownTask) {
+        if (-not (Test-Path $tpmNvSrc)) {
+            throw "tpm-nv.exe wurde nicht gebaut; Shutdown-Task kann nicht eingerichtet werden."
+        }
+        Install-NvShutdownScript -Label $Label -ToolExe $tpmNvSrc
     }
 
     Write-Host "`nFertig! Auf $targetRoot aktualisiert:" -ForegroundColor Green

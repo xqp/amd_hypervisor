@@ -37,6 +37,8 @@ unsafe extern "C" {
         response: *mut *mut u8,
     );
     fn TpmPlatformFailed() -> c_int;
+    fn PlatformNvExport(data: *mut u8, size: u32) -> c_int;
+    fn PlatformNvImport(data: *const u8, size: u32) -> c_int;
     fn IppNewestGeneration() -> c_int;
     fn IppSelectGeneration(generation: c_int) -> c_int;
 }
@@ -144,6 +146,64 @@ impl Tpm {
             },
             status,
         )
+    }
+
+    /// Powers the TPM on resuming from `nv`, a block saved by
+    /// [`Tpm::export_nv`], on the processor's own time and entropy, as the
+    /// hypervisor does with a block it carried across a power cycle. The
+    /// TPM keeps the state the block holds rather than being manufactured
+    /// afresh.
+    pub fn power_on_restoring(generation: Generation, nv: &[u8]) -> Self {
+        assert_eq!(
+            nv.len(),
+            crate::image::NV.size as usize,
+            "the block is the NV size"
+        );
+        let sources = Sources {
+            ticks: None,
+            ticks_per_second: counter_rate(),
+            entropy: None,
+            cancel: ptr::null(),
+        };
+        let exclusive = exclusive();
+        generation.select(&exclusive);
+        // SAFETY: the TPM is held by this thread alone; `nv` is as long as its
+        // size says, and `sources` is read before the power-on returns.
+        let status = unsafe {
+            assert_eq!(
+                PlatformNvImport(nv.as_ptr(), u32::try_from(nv.len()).expect("a size")),
+                1,
+                "the block was imported"
+            );
+            TpmPlatformConfigure(&sources);
+            TpmPlatformPowerOn()
+        };
+        assert_eq!(status, 0, "the TPM did not resume: status {status}");
+        Self {
+            _exclusive: exclusive,
+        }
+    }
+
+    /// The whole block of NV memory, as the hypervisor reads it out to save.
+    #[expect(
+        clippy::unused_self,
+        reason = "holding the TPM is what makes its NV the caller's to read"
+    )]
+    pub fn export_nv(&self) -> Vec<u8> {
+        let mut block = std::vec![0_u8; crate::image::NV.size as usize];
+        // SAFETY: the TPM is held by this thread alone; `block` is as long as
+        // the size passed.
+        assert_eq!(
+            unsafe {
+                PlatformNvExport(
+                    block.as_mut_ptr(),
+                    u32::try_from(block.len()).expect("a size"),
+                )
+            },
+            1,
+            "the block was exported"
+        );
+        block
     }
 
     /// Whether the TPM is in failure mode.

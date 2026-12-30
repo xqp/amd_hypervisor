@@ -153,7 +153,9 @@ impl NestedCensus {
         if self.window.exits < Self::INTERVAL {
             return false;
         }
-        let enabled = log_enabled!(Level::Info);
+        // Debug, not Info: these periodic summaries recur often enough to swamp
+        // a ring-buffer log, so they are kept off at the default Info level.
+        let enabled = log_enabled!(Level::Debug);
         if enabled {
             self.summarize();
         }

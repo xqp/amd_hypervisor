@@ -8,13 +8,13 @@
 
 #include "Tpm.h"
 
-#define MANUFACTURER    "XYZ "
-#define VENDOR_STRING_1 "xCG "
-#define VENDOR_STRING_2 "fTPM"
+#define MANUFACTURER    "AMD "
+#define VENDOR_STRING_1 "AMD "
+#define VENDOR_STRING_2 "\0\0\0\0"
 #define VENDOR_STRING_3 "\0\0\0\0"
 #define VENDOR_STRING_4 "\0\0\0\0"
-#define FIRMWARE_V1     (0x20240125)
-#define FIRMWARE_V2     (0x00120000)
+#define FIRMWARE_V1     (0x0003005E)
+#define FIRMWARE_V2     (0x00020005)
 #define SVN             10
 #define MAX_SVN         255
 

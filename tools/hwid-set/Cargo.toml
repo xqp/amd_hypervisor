@@ -1,0 +1,19 @@
+[package]
+name = "hwid-set"
+description = "Writes fixed Windows registry identity values (MachineGuid, ProductId, InstallDate, InstallTime) under elevation"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+] }
+
+[lints]
+workspace = true

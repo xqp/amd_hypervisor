@@ -2,16 +2,33 @@
 //
 // The memory the TPM keeps its state in.
 //
-// It is a block of RAM and nothing is ever written anywhere else, so what the
-// TPM calls committing it is nothing to do, and what it calls power loss
-// forgets everything. The TPM treats an erased cell as all ones.
+// It is a block of RAM the TPM reads and writes as it runs; what the TPM calls
+// committing it is nothing to do here, because the block is the only copy the
+// TPM itself has. The hypervisor, however, may carry the block across a power
+// cycle: before power on it writes a saved block in with _plat__NvImport() (or
+// writes the block's memory itself and calls _plat__NvMarkRestoring()), which
+// makes the next power on resume from it instead of manufacturing afresh; and
+// at any quiet moment it reads the block back out with _plat__NvExport(). The
+// TPM treats an erased cell as all ones.
+//
+// The block is given a section of its own so that the hypervisor knows where
+// it is in the enclave's memory, which is how it reads and writes it directly.
 
 #include "Tpm.h"
 
 #include "PlatformInternal.h"
 
-static unsigned char s_nv[NV_MEMORY_SIZE];
-static int           s_nvIsAvailable;
+// The section the block lives in, named so the hypervisor can find it among
+// the image's sections and reach the block in the enclave's memory.
+#define NV_SECTION __attribute__((section(".tpmnv")))
+
+static NV_SECTION unsigned char s_nv[NV_MEMORY_SIZE];
+static int                      s_nvIsAvailable;
+
+// Whether the next power on resumes from the block as it stands rather than
+// erasing it and manufacturing the TPM afresh. The hypervisor sets it once the
+// block holds a saved TPM's state; power on reads and clears it.
+static int s_nvRestoring;
 
 // Whether a range lies within the memory.
 static int InRange(unsigned int offset, unsigned int size)
@@ -130,12 +147,69 @@ LIB_EXPORT int _plat__NvMemoryMove(unsigned int sourceOffset,  // IN: source off
 }
 
 //***_plat__NvCommit()
-// The memory is the only copy there is, so there is nothing to write it to.
+// The memory is the only copy the TPM has, so there is nothing for the TPM to
+// write it to. The hypervisor carries it across a power cycle of its own
+// accord, by PlatformNvExport() and PlatformNvImport().
 //  Return Type: int
 //  0       NV write success
 LIB_EXPORT int _plat__NvCommit(void)
 {
     return 0;
+}
+
+//*** PlatformNvExport()
+// Copies the whole block of NV memory out, for the hypervisor to save. 'size'
+// must be the size of the block, which is NV_MEMORY_SIZE.
+//  Return Type: int
+//      TRUE(1)         the block was copied out
+//      FALSE(0)        'size' is not the size of the block
+int PlatformNvExport(void* data, unsigned int size)
+{
+    if(size != NV_MEMORY_SIZE)
+        return FALSE;
+    memcpy(data, s_nv, NV_MEMORY_SIZE);
+    return TRUE;
+}
+
+//*** PlatformNvImport()
+// Writes a saved block of NV memory in, and records that the next power on is
+// to resume from it rather than manufacture the TPM afresh. 'size' must be the
+// size of the block.
+//  Return Type: int
+//      TRUE(1)         the block was written and the next power on resumes
+//      FALSE(0)        'size' is not the size of the block; nothing changed
+int PlatformNvImport(const void* data, unsigned int size)
+{
+    if(size != NV_MEMORY_SIZE)
+        return FALSE;
+    memcpy(s_nv, data, NV_MEMORY_SIZE);
+    s_nvRestoring = TRUE;
+    return TRUE;
+}
+
+//*** PlatformNvMarkRestoring()
+// Records that the next power on is to resume from the block as it stands, for
+// the hypervisor that has written the block's memory itself in place of handing
+// the bytes to PlatformNvImport().
+void PlatformNvMarkRestoring(void)
+{
+    s_nvRestoring = TRUE;
+}
+
+//*** PlatformNvRestoring()
+// Whether the next power on is to resume from the block rather than erase it
+// and manufacture the TPM afresh.
+int PlatformNvRestoring(void)
+{
+    return s_nvRestoring;
+}
+
+//*** PlatformNvClearRestoring()
+// Forgets that a power on is to resume, so that a later one manufactures afresh
+// unless it is marked again. Power on calls it once it has taken the block up.
+void PlatformNvClearRestoring(void)
+{
+    s_nvRestoring = FALSE;
 }
 
 //***_plat__TearDown

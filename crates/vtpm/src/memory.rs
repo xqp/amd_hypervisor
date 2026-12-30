@@ -37,6 +37,10 @@ pub struct Memory {
     tables: Fixed,
     /// Where the mailbox's frames begin, its pages one after the other.
     mailbox: PhysAddr,
+    /// Where the TPM's NV memory begins: the `.tpmnv` section's frames, one
+    /// run, so the hypervisor reaches the block as a whole to save and restore
+    /// it.
+    nv: PhysAddr,
 }
 
 impl Memory {
@@ -50,6 +54,12 @@ impl Memory {
     /// be built for, [`VtpmError::OutOfFrames`] if the chunk cannot spare the
     /// frames, [`VtpmError::Unreachable`] if the window does not reach one, or
     /// [`VtpmError::Npt`] if the nested tables cannot be built.
+    ///
+    /// # Panics
+    ///
+    /// If the image has no `.tpmnv` section for the TPM's NV memory, which the
+    /// build always emits, so this cannot happen for an image this is built
+    /// with.
     pub fn load(frames: &mut Frames, window: DirectMap) -> Result<Self, VtpmError> {
         if !processor::features().contains(Features::GIB_PAGES) {
             return Err(VtpmError::NoGibPages);
@@ -58,10 +68,24 @@ impl Memory {
         run(frames, window, &mut tables, &PAGING)?;
         let mailbox = run(frames, window, &mut tables, &MAILBOX)?;
         run(frames, window, &mut tables, &STACK)?;
-        for section in image::SECTIONS.iter().map(section) {
-            pages(frames, window, &mut tables, &section)?;
+        // Every section is loaded into frames taken a page at a time, except
+        // the TPM's NV memory, which is loaded into one run so the hypervisor
+        // reaches the whole block through the window to save and restore it.
+        let mut nv = None;
+        for raw in &image::SECTIONS {
+            let piece = section(raw);
+            if raw.address == image::NV.base {
+                nv = Some(run(frames, window, &mut tables, &piece)?);
+            } else {
+                pages(frames, window, &mut tables, &piece)?;
+            }
         }
-        Ok(Self { tables, mailbox })
+        let nv = nv.expect("the image has a .tpmnv section for the TPM's NV memory");
+        Ok(Self {
+            tables,
+            mailbox,
+            nv,
+        })
     }
 
     /// Describes `pages` as the window's, one after the other from its first
@@ -99,6 +123,13 @@ impl Memory {
     #[must_use]
     pub const fn mailbox(&self) -> PhysAddr {
         self.mailbox
+    }
+
+    /// Where the TPM's NV memory begins: the `.tpmnv` section's frames, one
+    /// run, which the hypervisor reads out to save and writes back to restore.
+    #[must_use]
+    pub const fn nv(&self) -> PhysAddr {
+        self.nv
     }
 
     /// The value the guest's `CR3` holds: where its own paging's top table is.
@@ -312,6 +343,12 @@ const _: () = assert!(
 const _: () = assert!(
     layout::MAPPED_END == 1 << 30,
     "the guest's paging maps one gigabyte"
+);
+const _: () = assert!(
+    image::NV.base.is_multiple_of(FRAME_SIZE)
+        && image::NV.size.is_multiple_of(FRAME_SIZE)
+        && (image::NV.size / FRAME_SIZE).is_power_of_two(),
+    "the TPM's NV memory is a power of two of whole pages, to load in one run"
 );
 
 #[cfg(test)]

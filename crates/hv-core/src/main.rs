@@ -410,7 +410,7 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     // On the processor the guest is entered on, before it first runs: the TPM
     // runs in the guest's place, which is free for as long as it likes now.
     #[cfg(feature = "vtpm")]
-    paging::with(|space| start_tpm(space, &vcpu))?;
+    paging::with(|space| start_tpm(space, &vcpu, handoff))?;
 
     // No host firmware method may change the bus after its final snapshot.
     // Both DIMM identity surfaces are published before firmware first resumes.
@@ -525,14 +525,33 @@ fn install_overlay(
 /// keeping the machine's own, and why is worth a record rather than a refusal
 /// to boot. Nothing in a boot that chose to go without it.
 #[cfg(feature = "vtpm")]
-fn start_tpm(space: &mut AddressSpace, vcpu: &Vcpu) {
+fn start_tpm(space: &mut AddressSpace, vcpu: &Vcpu, handoff: &Handoff) {
+    // The loader reads the TPM's saved NV memory to a reserved run of RAM and
+    // names it in the handoff; it is restored only where it is the size the
+    // TPM's NV memory is, and otherwise the TPM is manufactured afresh. It is
+    // read here, once, before the TPM is powered on — the one time it is read.
+    const NV: usize = vtpm::nv_size();
     if !config::vtpm() {
         return;
     }
     let window = space.direct_map();
+    let mut saved = [0u8; NV];
+    let restore = (handoff.nv_size == NV as u64)
+        .then(|| window.ptr::<[u8; NV]>(PhysAddr::new(handoff.nv_base)).ok())
+        .flatten()
+        .map(|block| {
+            // SAFETY: the loader reserved NV bytes at `nv_base` in RAM the
+            // window reaches, as `ptr` checked; nothing else writes them, and
+            // they are only read here into a buffer of the same size.
+            saved.copy_from_slice(unsafe { &*block.as_ptr() });
+            &saved[..]
+        });
+    if restore.is_some() {
+        info!("core: the TPM's saved NV memory is restored from the handoff");
+    }
     // SAFETY: `virtualize` enabled extended state on this processor, which it
     // does in every image built with the TPM.
-    match unsafe { vtpm::start(space.frames(), window, vcpu) } {
+    match unsafe { vtpm::start(space.frames(), window, vcpu, restore) } {
         Ok(_) => info!("core: the TPM is powered on"),
         Err(error) => warn!("core: the TPM did not start, the machine keeps its own: {error}"),
     }

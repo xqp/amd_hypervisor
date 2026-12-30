@@ -132,6 +132,73 @@ impl Dump for VtpmDump {
 
 impl Wire for DumpHeader<VtpmPresent> {}
 
+/// The TPM's NV memory, saved so the TPM resumes from the state it holds after
+/// a power cycle.
+///
+/// The answer to [`Command::VTPM_NV_READ`](crate::Command::VTPM_NV_READ). The
+/// block is present only where the TPM was idle enough to read it unchanging; a
+/// reader that finds it absent asks again once the TPM has nothing else to do.
+/// An image built without the TPM answers with the block absent.
+#[derive(Debug)]
+#[repr(C)]
+pub struct VtpmNv {
+    /// What this is, and whether the block below holds anything.
+    pub header: DumpHeader<VtpmNvPresent>,
+    /// The TPM's NV memory, byte for byte.
+    pub block: [u8; crate::VTPM_NV_BYTES],
+}
+
+impl VtpmNv {
+    /// A buffer with nothing in it, which is what a caller passes in.
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            header: DumpHeader {
+                magic: 0,
+                present: VtpmNvPresent::empty(),
+                version: 0,
+                bytes: 0,
+                cpu_index: 0,
+                apic_id: 0,
+                cpl: 0,
+                processors: 0,
+            },
+            block: [0; crate::VTPM_NV_BYTES],
+        }
+    }
+}
+
+impl Dump for VtpmNv {
+    type Present = VtpmNvPresent;
+
+    /// `"PULZVTNV"`.
+    const MAGIC: u64 = u64::from_le_bytes(*b"PULZVTNV");
+
+    fn header(&self) -> &DumpHeader<VtpmNvPresent> {
+        &self.header
+    }
+}
+
+impl Wire for DumpHeader<VtpmNvPresent> {}
+
+bitflags! {
+    /// Which sections of a [`VtpmNv`] hold anything.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[repr(transparent)]
+    pub struct VtpmNvPresent: u64 {
+        /// The block of NV memory was read.
+        const BLOCK = 1 << 0;
+    }
+}
+
+/// The NV answer is its header and its block with nothing between them.
+const _: () = assert!(
+    size_of::<DumpHeader<VtpmNvPresent>>() == 40
+        && size_of::<VtpmNv>() == size_of::<DumpHeader<VtpmNvPresent>>() + crate::VTPM_NV_BYTES
+        && align_of::<VtpmNv>() as u64 == crate::ALIGNMENT,
+    "the TPM NV answer has padding between its header and block, or is misaligned for a buffer",
+);
+
 /// What became of taking the machine's TPM over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]

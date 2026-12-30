@@ -230,7 +230,10 @@ impl Census {
     pub(crate) fn record(&mut self, vcpu: &Vcpu) {
         let code = vcpu.primary_control().exit_code;
         if self.count(code) && self.due(uptime()) {
-            if log_enabled!(Level::Info) {
+            // Debug, not Info: these periodic per-processor summaries recur
+            // often enough to swamp a ring-buffer log, so they are kept off at
+            // the default Info level and surface only when Debug is asked for.
+            if log_enabled!(Level::Debug) {
                 self.summarize(vcpu);
             }
             self.reset();

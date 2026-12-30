@@ -125,7 +125,7 @@ struct Field {
 /// the TPM answers it, then sets `status_sequence` to the request's sequence.
 /// The first page is the conversation; the second is the input of a request,
 /// which for a command is the command, and holds the largest the TPM takes.
-const MAILBOX: [Field; 14] = [
+const MAILBOX: [Field; 15] = [
     Field {
         name: "request_sequence",
         kind: Kind::U32,
@@ -202,6 +202,14 @@ const MAILBOX: [Field; 14] = [
         kind: Kind::U32,
         offset: 0x30,
         doc: "How many bytes of LOG the text the TPM logs is.",
+    },
+    Field {
+        name: "restore",
+        kind: Kind::U32,
+        offset: 0x34,
+        doc: "For INIT: nonzero to resume the TPM from the block of NV memory as \
+              it stands, which the hypervisor has written back, rather than erase \
+              it and manufacture the TPM afresh.",
     },
     Field {
         name: "log",
