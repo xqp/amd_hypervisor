@@ -35,6 +35,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+use log::info;
 use pci::{Pci, header::Layout};
 use spoof::{Seed, bytes};
 
@@ -104,6 +105,11 @@ pub fn targets(pci: &Pci) -> Vec<Target> {
             continue;
         };
         let address = function.address();
+        info!(
+            "subsys: {address} ({:04x}:{:04x}) subsystem {original:#010x} answers {subsystem:#010x}",
+            function.vendor(),
+            function.device(),
+        );
         targets.push(Target {
             key: key(address.bus().get(), address.device(), address.function()),
             subsystem,
