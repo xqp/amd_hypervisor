@@ -180,6 +180,11 @@ overlay = ["config/overlay", "dep:overlay", "exits/overlay"]
 # original SPD and SMBIOS memory-device serials.
 dimm = ["config/dimm"]
 
+# Observes the guest's legacy PCI configuration accesses (0xCF8/0xCFC) without
+# changing them, logging which functions and offsets it reads. Reconnaissance
+# for config-space spoofing; readable through the hypervisor log (hv-log).
+pciconf-capture = ["config/pciconf-capture"]
+
 # Trusts the guest with the machine: its debugging calls may reach the physical
 # memory of the guest it runs under, and the machine's own, the hypervisor's
 # included.

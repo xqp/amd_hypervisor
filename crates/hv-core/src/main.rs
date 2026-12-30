@@ -472,6 +472,7 @@ fn prepare_partition(
     handoff: &Handoff,
 ) -> Result<(), CoreError> {
     publish_idle_states(partition, acpi, described);
+    exits::pciconf::intercept(partition);
     install_overlay(pci, partition, handoff)
 }
 

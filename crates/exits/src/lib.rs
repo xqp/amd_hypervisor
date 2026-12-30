@@ -108,6 +108,7 @@ mod mice;
 mod msr;
 pub mod mtrr;
 mod npf;
+pub mod pciconf;
 mod sleep;
 mod stop;
 mod task_priority;

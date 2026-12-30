@@ -247,6 +247,17 @@ pub const OVERLAY: bool = cfg!(feature = "overlay");
 /// memory-device serials remain unchanged.
 pub const DIMM: bool = !cfg!(feature = "dimm");
 
+/// Whether the guest's legacy PCI configuration accesses are observed: every
+/// read through the `CONFIG_ADDRESS`/`CONFIG_DATA` ports (`0xCF8`/`0xCFC`) is
+/// logged by the function and offset it names, without changing what the guest
+/// reads.
+///
+/// Off unless the image is built with the `pciconf-capture` feature. This is
+/// reconnaissance — it forwards every access unchanged — to learn which
+/// configuration fields a program reads before anything is spoofed on that
+/// path.
+pub const PCICONF_CAPTURE: bool = cfg!(feature = "pciconf-capture");
+
 /// Whether the guest is trusted with the machine: the memory commands of the
 /// debugging interface may address the physical memory of the guest it runs
 /// under, and the machine's own with no tables in between, which includes the

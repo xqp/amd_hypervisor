@@ -29,6 +29,11 @@ struct Native;
 
 impl Ports for Native {
     fn input(&mut self, port: u16, width: IoWidth) -> u32 {
+        // Capture-only: note which configuration register the guest reads,
+        // leaving the access itself to be served below unchanged.
+        if config::PCICONF_CAPTURE {
+            crate::pciconf::observe_input(port, width);
+        }
         #[cfg(feature = "overlay")]
         if let Some(value) = overlay::io_input(port, width) {
             return value;
