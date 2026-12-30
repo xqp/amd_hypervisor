@@ -1,6 +1,6 @@
 [package]
 name = "dsn"
-description = "PCIe Device Serial Number ECAM interposition, answered from the machine's seed"
+description = "PCI identity ECAM interposition (Device Serial Number, subsystem ID), answered from the machine's seed"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -15,10 +15,22 @@ partition = { workspace = true }
 pci = { workspace = true }
 spoof = { workspace = true }
 x86_64 = { workspace = true }
+# Only pulled in by the `subsystem` feature, to decide and derive the subsystem
+# identity the same way the legacy-port overlay does.
+subsys = { workspace = true, optional = true }
 
 [features]
+# Also overlay the subsystem identity (config offset 0x2C), from the subsys
+# crate, so the ECAM path answers it identically to the legacy-port overlay.
+subsystem = ["dep:subsys"]
 # Keeps feature-gated runtime types identical across dependency paths.
-no-crash = ["config/no-crash", "emulate/no-crash", "npt/no-crash", "partition/no-crash"]
+no-crash = [
+    "config/no-crash",
+    "emulate/no-crash",
+    "npt/no-crash",
+    "partition/no-crash",
+    "subsys?/no-crash",
+]
 
 [lints]
 workspace = true

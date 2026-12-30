@@ -36,7 +36,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use log::info;
-use pci::{Pci, header::Layout};
+use pci::{Function, Pci, header::Layout};
 use spoof::{Seed, bytes};
 
 /// Base class of a display controller (a GPU), left untouched so its driver,
@@ -83,6 +83,30 @@ pub fn spoofed(original: u32, seed: &Seed) -> Option<u32> {
     Some(value)
 }
 
+/// Decides the subsystem identity the overlay should answer for one function,
+/// returning `(original, replacement)` or `None` to leave the function alone.
+///
+/// A function is left alone unless it is a type-0 endpoint that is not a
+/// display controller and carries a real subsystem identity — the same rule for
+/// the legacy-port overlay and the ECAM overlay, so both answer identically and
+/// a reader cannot tell the two paths apart. Offset `0x2C` is a subsystem
+/// identity only on a type-0 header (a prefetchable-memory limit on a bridge),
+/// and a display controller's driver may match its INF on the pair, so both are
+/// excluded.
+#[must_use]
+pub fn subsystem(function: &Function, seed: &Seed) -> Option<(u32, u32)> {
+    if !matches!(function.layout(), Layout::Endpoint) {
+        return None;
+    }
+    if function.class().base() == DISPLAY {
+        return None;
+    }
+    let original =
+        u32::from(function.subsystem_vendor()) | u32::from(function.subsystem_device()) << 16;
+    let replacement = spoofed(original, seed)?;
+    Some((original, replacement))
+}
+
 /// Builds the overlay table: every type-0 endpoint that is not a display
 /// controller and carries a real subsystem identity, with its replacement.
 ///
@@ -93,15 +117,7 @@ pub fn targets(pci: &Pci) -> Vec<Target> {
     let seed = config::serial_seed();
     let mut targets = Vec::new();
     for function in pci.topology().functions() {
-        if !matches!(function.layout(), Layout::Endpoint) {
-            continue;
-        }
-        if function.class().base() == DISPLAY {
-            continue;
-        }
-        let original =
-            u32::from(function.subsystem_vendor()) | u32::from(function.subsystem_device()) << 16;
-        let Some(subsystem) = spoofed(original, &seed) else {
+        let Some((original, subsystem)) = subsystem(function, &seed) else {
             continue;
         };
         let address = function.address();

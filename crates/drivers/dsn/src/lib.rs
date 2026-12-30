@@ -1,27 +1,32 @@
-//! PCI Express Device Serial Number (DSN) interposition over ECAM.
+//! PCI identity interposition over ECAM.
 //!
-//! PCI Express functions may carry an eight-byte globally unique serial number
-//! in Extended Capability `0x0003` (Device Serial Number), sitting at bytes
-//! `[cap + 4 .. cap + 12)` inside the function's 4 KiB ECAM configuration page.
-//! Because extended configuration space is reached through ECAM memory-mapped
-//! I/O, trapping that 4 KiB page in L0 nested page tables answers every read of
-//! the serial number consistently from [`config::serial_seed`] for firmware,
-//! L1, and any nested L2 guest alike — composed L2 nested tables inherit L0's
-//! interposed regions automatically.
+//! A PCI function's 4 KiB ECAM configuration page is reached through
+//! memory-mapped I/O, so trapping it in L0 nested page tables answers every
+//! read of the identity fields on it consistently from [`config::serial_seed`]
+//! for firmware, L1, and any nested L2 guest alike — composed L2 nested tables
+//! inherit L0's interposed regions automatically. Two fields are overlaid:
+//!
+//! - the eight-byte **Device Serial Number** in Extended Capability `0x0003`,
+//!   at `[cap + 4 .. cap + 12)` in extended configuration space; and
+//! - with the `subsystem` feature, the four-byte **subsystem identity** at
+//!   config offset `0x2C` (Subsystem Vendor + Device ID), the same value the
+//!   legacy-port overlay in the exits crate answers so the two paths agree and
+//!   a reader going through ECAM cannot catch a discrepancy.
 //!
 //! # Cost model
 //!
-//! Only functions that actually publish a non-trivial DSN capability have their
-//! single 4 KiB ECAM page trapped; every other `PCIe` function and every BAR
-//! (data path, interrupts, DMA) stays untouched. On a trapped ECAM page:
+//! Only functions that actually carry a field to overlay have their single
+//! 4 KiB ECAM page trapped; every other function and every BAR (data path,
+//! interrupts, DMA) stays untouched. Configuration reads are bursty at `PnP`
+//! enumeration and rare afterwards, so this is not a hot path. On a trapped
+//! page:
 //!
-//! - Reads and writes outside `[cap + 4 .. cap + 12)` pass straight through to
-//!   the underlying hardware mapping (`Hardware::Reached` / `Commit::Hardware`)
-//!   after two integer bounds checks.
-//! - Reads wholly inside `[cap + 4 .. cap + 12)` answer directly out of the
-//!   cached 8-byte replacement without touching the uncached ECAM mapping.
-//! - Reads straddling the DSN boundary read hardware once and overlay only the
-//!   bytes that fall inside the serial field.
+//! - Reads and writes outside every overlaid field pass straight through to the
+//!   underlying hardware mapping (`Hardware::Reached` / `Commit::Hardware`).
+//! - Reads wholly inside one field answer directly out of the cached
+//!   replacement without touching the uncached ECAM mapping.
+//! - Reads straddling a field boundary read hardware once and overlay only the
+//!   bytes that fall inside a field.
 //!
 //! # Failing open
 //!
@@ -87,58 +92,128 @@ pub fn spoofed(original: u64, seed: &Seed) -> Option<u64> {
     Some(value)
 }
 
-/// One `PCIe` function's 4 KiB ECAM configuration page with its DSN replaced.
+/// One overlaid field inside a 4 KiB ECAM page: a short run of little-endian
+/// replacement bytes at a fixed offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Field {
+    /// Byte offset of the field inside the 4 KiB page.
+    offset: u16,
+    /// Length of the field in bytes, `1..=8`.
+    len: u8,
+    /// Little-endian replacement bytes; only the first `len` are meaningful.
+    bytes: [u8; SERIAL_BYTES],
+}
+
+impl Field {
+    /// First byte offset the field covers.
+    const fn start(&self) -> u64 {
+        self.offset as u64
+    }
+
+    /// One past the last byte offset the field covers.
+    const fn end(&self) -> u64 {
+        self.offset as u64 + self.len as u64
+    }
+
+    /// The replacement byte at absolute page `offset`, if the field covers it.
+    fn byte(&self, offset: u64) -> Option<u8> {
+        let within = usize::try_from(offset.checked_sub(self.start())?).ok()?;
+        (within < self.len as usize).then(|| self.bytes[within])
+    }
+}
+
+/// Builds the Device Serial Number field for a DSN capability at `capability`.
+///
+/// Returns `None` if `capability` is outside extended configuration space,
+/// misaligned, overflows the 4 KiB ECAM page, or if `original` carries no real
+/// serial number.
+fn serial_field(capability: Offset, original: u64, seed: &Seed) -> Option<Field> {
+    let cap = capability.get();
+    if cap < EXTENDED_START || !cap.is_multiple_of(4) {
+        return None;
+    }
+    let cap_end = cap.checked_add(CAPABILITY_BYTES)?;
+    if u64::from(cap_end) > PAGE_BYTES {
+        return None;
+    }
+    Some(Field {
+        offset: cap + SERIAL_OFFSET,
+        // The Device Serial Number register pair is exactly SERIAL_BYTES (8)
+        // bytes, so the length is a literal rather than a narrowing cast.
+        len: 8,
+        bytes: spoofed(original, seed)?.to_le_bytes(),
+    })
+}
+
+/// Builds the subsystem-identity field (config offset `0x2C`, four bytes) from
+/// a 32-bit replacement.
+#[cfg(feature = "subsystem")]
+fn subsystem_field(replacement: u32) -> Field {
+    let bytes = replacement.to_le_bytes();
+    Field {
+        offset: subsys::SUBSYSTEM_OFFSET,
+        len: 4,
+        bytes: [bytes[0], bytes[1], bytes[2], bytes[3], 0, 0, 0, 0],
+    }
+}
+
+/// One PCI function's 4 KiB ECAM configuration page with its identity fields
+/// overlaid: the Device Serial Number in extended space and/or the subsystem
+/// identity at offset `0x2C`. A read of an overlaid field answers from the
+/// cached replacement; every other byte passes through to hardware.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConfigPage {
-    /// Byte offset inside the 4 KiB page where the 8-byte serial starts (`cap +
-    /// 4`).
-    dsn_offset: u16,
-    /// Little-endian replacement bytes for `[dsn_offset .. dsn_offset + 8)`.
-    replacement: [u8; SERIAL_BYTES],
+    /// The subsystem-identity field, when this function has one overlaid.
+    subsystem: Option<Field>,
+    /// The Device Serial Number field, when this function has one overlaid.
+    dsn: Option<Field>,
 }
 
 impl ConfigPage {
-    /// Builds a config-page handler for a DSN capability starting at
-    /// `capability`.
+    /// Builds a serial-only config-page handler for a DSN capability starting
+    /// at `capability`.
     ///
-    /// Returns `None` if `capability` is outside extended configuration space,
-    /// misaligned, overflows the 4 KiB ECAM page, or if `original` carries no
-    /// real serial number.
+    /// Returns `None` under the same conditions as [`serial_field`].
     #[must_use]
     pub fn new(capability: Offset, original: u64, seed: &Seed) -> Option<Self> {
-        let cap = capability.get();
-        if cap < EXTENDED_START || !cap.is_multiple_of(4) {
-            return None;
-        }
-        let cap_end = cap.checked_add(CAPABILITY_BYTES)?;
-        if u64::from(cap_end) > PAGE_BYTES {
-            return None;
-        }
-        let replacement = spoofed(original, seed)?.to_le_bytes();
         Some(Self {
-            dsn_offset: cap + SERIAL_OFFSET,
-            replacement,
+            subsystem: None,
+            dsn: Some(serial_field(capability, original, seed)?),
         })
     }
 
-    /// Byte offset inside the 4 KiB ECAM page where the 8-byte serial begins.
+    /// Byte offset inside the 4 KiB ECAM page where the 8-byte serial begins,
+    /// or zero when no serial is overlaid.
     #[must_use]
     pub const fn dsn_offset(&self) -> u16 {
-        self.dsn_offset
+        match self.dsn {
+            Some(field) => field.offset,
+            None => 0,
+        }
     }
 
-    /// Replacement 64-bit Device Serial Number shown to the guest.
+    /// Replacement 64-bit Device Serial Number shown to the guest, or zero when
+    /// no serial is overlaid.
     #[must_use]
     pub const fn replacement(&self) -> u64 {
-        u64::from_le_bytes(self.replacement)
+        match self.dsn {
+            Some(field) => u64::from_le_bytes(field.bytes),
+            None => 0,
+        }
+    }
+
+    /// The fields this page overlays, in ascending offset order. Fields never
+    /// overlap, so at most one contains any given access.
+    fn fields(&self) -> impl Iterator<Item = &Field> {
+        self.subsystem.iter().chain(self.dsn.iter())
     }
 
     /// Answers one scalar read of `width` bytes at `offset` within the ECAM
     /// page.
     ///
     /// `hardware` is invoked only when the access reads at least one byte
-    /// outside the 8-byte DSN field; reads contained completely inside the DSN
-    /// field avoid touching the uncached ECAM mapping altogether.
+    /// outside every overlaid field; a read contained completely inside one
+    /// field avoids touching the uncached ECAM mapping altogether.
     #[must_use]
     pub fn read_register(
         &self,
@@ -148,26 +223,30 @@ impl ConfigPage {
     ) -> Data {
         let len = width.bytes() as u64;
         let end = offset.saturating_add(len);
-        let dsn_start = u64::from(self.dsn_offset);
-        let dsn_end = dsn_start + SERIAL_BYTES as u64;
 
-        // Fast path: access does not touch the 8-byte DSN field at all.
-        if end <= dsn_start || offset >= dsn_end {
+        // Fast path: a read wholly inside one field answers from the cached
+        // replacement and never touches hardware.
+        for field in self.fields() {
+            if offset >= field.start() && end <= field.end() {
+                let start = usize::try_from(offset - field.start()).unwrap_or(0);
+                let mut value = 0_u64;
+                for pos in 0..width.bytes() {
+                    value |= u64::from(field.bytes[start + pos]) << (pos * 8);
+                }
+                return Data::from_u64(value, width);
+            }
+        }
+
+        // No field in range: pass straight through to hardware.
+        if !self
+            .fields()
+            .any(|field| offset < field.end() && end > field.start())
+        {
             return hardware().unwrap_or_else(|| Data::from_u64(0, width));
         }
 
-        // Pure DSN read: answer directly from cached replacement without MMIO.
-        if offset >= dsn_start && end <= dsn_end {
-            let start_idx = usize::try_from(offset - dsn_start).unwrap_or(0);
-            let mut value = 0_u64;
-            for pos in 0..width.bytes() {
-                value |= u64::from(self.replacement[start_idx + pos]) << (pos * 8);
-            }
-            return Data::from_u64(value, width);
-        }
-
-        // Straddling read: keep hardware bytes outside the DSN field and overlay
-        // the replacement bytes inside it.
+        // Straddling read: keep hardware bytes outside every field and overlay
+        // the replacement bytes inside.
         let mut bytes = [0_u8; 16];
         if let Some(real) = hardware() {
             let real = real.bytes();
@@ -175,11 +254,10 @@ impl ConfigPage {
         }
         for (pos, slot) in bytes.iter_mut().enumerate().take(width.bytes()) {
             let absolute = offset + pos as u64;
-            if let Some(within) = absolute.checked_sub(dsn_start)
-                && let Ok(within) = usize::try_from(within)
-                && let Some(&byte) = self.replacement.get(within)
-            {
-                *slot = byte;
+            for field in self.fields() {
+                if let Some(byte) = field.byte(absolute) {
+                    *slot = byte;
+                }
             }
         }
         match width {
@@ -209,47 +287,94 @@ impl Device for ConfigPage {
     }
 
     fn write(&self, _access: Write<'_>) -> Commit {
-        // The PCIe DSN capability is architecturally read-only, while every
-        // other writable register on the ECAM page (command, status, MSI-X,
-        // PMCSR, AER) belongs to hardware.
+        // Every overlaid identity field is architecturally read-only, while
+        // every writable register on the page (command, status, MSI-X, PMCSR,
+        // AER) belongs to hardware.
         Commit::Hardware
     }
 }
 
-/// Builds the interposition region for `function` if it exposes a real `PCIe`
-/// DSN over ECAM, returning the region alongside `(original, replacement)`.
+/// What one function's ECAM interposition answers, carried to the bring-up log.
+pub struct Answer {
+    /// Guest-physical base of the trapped 4 KiB ECAM page.
+    gpa: u64,
+    /// `(original, replacement)` Device Serial Number, when one is overlaid.
+    serial: Option<(u64, u64)>,
+    /// `(original, replacement)` subsystem identity, when one is overlaid.
+    subsystem: Option<(u32, u32)>,
+}
+
+/// Builds the ECAM interposition region for `function` if it needs any identity
+/// field overlaid, returning the region alongside what it answers.
+///
+/// A single 4 KiB page carries both fields, so a function that has a DSN *and*
+/// a spoofed subsystem identity is trapped once, not twice.
 #[must_use]
-pub fn region(function: &Function, seed: &Seed) -> Option<(Region, u64, u64)> {
+pub fn region(function: &Function, seed: &Seed) -> Option<(Region, Answer)> {
     let gpa = function.phys()?;
     if !gpa.as_u64().is_multiple_of(PAGE_BYTES) {
         return None;
     }
-    let capability = function.capabilities().serial_number()?;
-    let original = function.serial()?;
-    let page = ConfigPage::new(capability, original, seed)?;
-    let replacement = page.replacement();
+
+    let serial = function
+        .capabilities()
+        .serial_number()
+        .and_then(|capability| Some((capability, function.serial()?)))
+        .and_then(|(capability, original)| {
+            Some((serial_field(capability, original, seed)?, original))
+        });
+
+    #[cfg(feature = "subsystem")]
+    let subsystem = subsys::subsystem(function, seed);
+    #[cfg(not(feature = "subsystem"))]
+    let subsystem: Option<(u32, u32)> = None;
+
+    let subsystem_overlay = {
+        #[cfg(feature = "subsystem")]
+        {
+            subsystem.map(|(_, replacement)| subsystem_field(replacement))
+        }
+        #[cfg(not(feature = "subsystem"))]
+        {
+            None
+        }
+    };
+
+    if serial.is_none() && subsystem_overlay.is_none() {
+        return None;
+    }
+
+    let page = ConfigPage {
+        subsystem: subsystem_overlay,
+        dsn: serial.map(|(field, _)| field),
+    };
+    let answer = Answer {
+        gpa: gpa.as_u64(),
+        serial: serial.map(|(field, original)| (original, u64::from_le_bytes(field.bytes))),
+        subsystem,
+    };
     let region = Region {
         gpa,
         bytes: PAGE_BYTES,
         trap: Some(Trap::Everything),
         device: Box::new(page),
     };
-    Some((region, original, replacement))
+    Some((region, answer))
 }
 
-/// Interposes the ECAM page of every `PCIe` function that advertises a real
-/// Device Serial Number, returning the nested-table change to discharge.
+/// Interposes the ECAM page of every PCI function that carries an identity
+/// field to overlay, returning the nested-table change to discharge.
 ///
 /// Called once during bring-up before the first guest entry so firmware, L1,
-/// and every composed L2 guest observe only the spoofed serial numbers. Fails
-/// open per function if any registration is refused.
+/// and every composed L2 guest observe only the spoofed identities. Fails open
+/// per function if any registration is refused.
 pub fn interpose(space: &mut AddressSpace, partition: &Partition, pci: &Pci) -> Change {
     let seed = config::serial_seed();
     let mut owed = Change::None;
     let mut taken = 0_u32;
 
     for function in pci.topology().functions() {
-        let Some((region, original, replacement)) = region(function, &seed) else {
+        let Some((region, answer)) = region(function, &seed) else {
             continue;
         };
         let gpa = region.gpa;
@@ -257,19 +382,28 @@ pub fn interpose(space: &mut AddressSpace, partition: &Partition, pci: &Pci) -> 
             Ok(change) => {
                 owed = owed.and(change);
                 taken += 1;
-                info!(
-                    "dsn: {} ({:04x}:{:04x}) ECAM at {:#x} answers {:#018x} in place of {:#018x}",
-                    function.address(),
-                    function.vendor(),
-                    function.device(),
-                    gpa.as_u64(),
-                    replacement,
-                    original,
-                );
+                if let Some((original, replacement)) = answer.subsystem {
+                    info!(
+                        "ecam: {} ({:04x}:{:04x}) at {:#x} subsystem {original:#010x} answers {replacement:#010x}",
+                        function.address(),
+                        function.vendor(),
+                        function.device(),
+                        answer.gpa,
+                    );
+                }
+                if let Some((original, replacement)) = answer.serial {
+                    info!(
+                        "ecam: {} ({:04x}:{:04x}) at {:#x} serial {original:#018x} answers {replacement:#018x}",
+                        function.address(),
+                        function.vendor(),
+                        function.device(),
+                        answer.gpa,
+                    );
+                }
             }
             Err(error) => {
                 warn!(
-                    "dsn: {} ECAM at {:#x} was left alone: {error}",
+                    "ecam: {} ECAM at {:#x} was left alone: {error}",
                     function.address(),
                     gpa.as_u64(),
                 );
@@ -278,9 +412,9 @@ pub fn interpose(space: &mut AddressSpace, partition: &Partition, pci: &Pci) -> 
     }
 
     if taken == 0 {
-        info!("dsn: no PCIe device serial number capabilities to interpose");
+        info!("ecam: no PCI identity fields to interpose");
     } else {
-        info!("dsn: interposed {taken} PCIe function ECAM page(s)");
+        info!("ecam: interposed {taken} PCI function ECAM page(s)");
     }
     owed
 }

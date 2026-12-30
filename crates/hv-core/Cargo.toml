@@ -192,7 +192,7 @@ pciconf-capture = ["config/pciconf-capture"]
 # legacy configuration ports for every type-0 endpoint that is not a display
 # controller, so an enumeration over 0xCF8/0xCFC reads a spoofed board; the GPU
 # and bridges are left alone so their drivers still bind.
-pciconf-spoof = ["config/pciconf-spoof", "dep:subsys"]
+pciconf-spoof = ["config/pciconf-spoof", "dep:subsys", "dsn/subsystem"]
 
 # Trusts the guest with the machine: its debugging calls may reach the physical
 # memory of the guest it runs under, and the machine's own, the hypervisor's
