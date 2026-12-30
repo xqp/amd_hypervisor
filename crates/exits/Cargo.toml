@@ -63,6 +63,9 @@ portal = { workspace = true }
 probe = { workspace = true }
 processor = { workspace = true }
 serial = { workspace = true }
+# A write-once cell for the subsystem overlay table, filled during bring-up and
+# only read once a guest runs.
+spin = { workspace = true }
 svm = { workspace = true }
 thiserror = { workspace = true }
 vcpu = { workspace = true }

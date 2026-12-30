@@ -1,0 +1,19 @@
+[package]
+name = "subsys"
+description = "PCI subsystem-identity overlay over the legacy configuration ports, answered from the machine's seed"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+config = { workspace = true }
+log = { workspace = true }
+pci = { workspace = true }
+spoof = { workspace = true }
+
+[features]
+# Keeps feature-gated runtime types identical across dependency paths.
+no-crash = ["config/no-crash"]
+
+[lints]
+workspace = true

@@ -34,6 +34,9 @@ amdgpu = { workspace = true }
 descriptors = { workspace = true }
 dimm = { workspace = true }
 dsn = { workspace = true }
+# The subsystem-identity overlay table, built from the PCI topology. Only in the
+# image that spoofs subsystem IDs over the legacy configuration ports.
+subsys = { workspace = true, optional = true }
 emulate = { workspace = true }
 exits = { workspace = true }
 handoff = { workspace = true }
@@ -185,6 +188,12 @@ dimm = ["config/dimm"]
 # for config-space spoofing; readable through the hypervisor log (hv-log).
 pciconf-capture = ["config/pciconf-capture"]
 
+# Overlays a seed-derived subsystem identity (config offset 0x2C) over the
+# legacy configuration ports for every type-0 endpoint that is not a display
+# controller, so an enumeration over 0xCF8/0xCFC reads a spoofed board; the GPU
+# and bridges are left alone so their drivers still bind.
+pciconf-spoof = ["config/pciconf-spoof", "dep:subsys"]
+
 # Trusts the guest with the machine: its debugging calls may reach the physical
 # memory of the guest it runs under, and the machine's own, the hypervisor's
 # included.
@@ -216,6 +225,7 @@ no-crash = [
     "nested/no-crash",
     "npt/no-crash",
     "partition/no-crash",
+    "subsys?/no-crash",
     "pmu/no-crash",
     "snapshot/no-crash",
     "vcpu/no-crash",

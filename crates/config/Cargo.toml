@@ -96,6 +96,12 @@ dimm = []
 # functions and offsets it reads. Reconnaissance for config-space spoofing.
 pciconf-capture = []
 
+# Overlays a spoofed subsystem identity (config offset 0x2C) over the legacy
+# PCI configuration ports for every type-0 endpoint that is not a display
+# controller. Defeats a fingerprint that enumerates subsystem IDs over
+# CONFIG_ADDRESS/CONFIG_DATA; leaves the GPU untouched so its driver still binds.
+pciconf-spoof = []
+
 # Trusts the guest with the machine: its debugging calls may reach the physical
 # memory of the guest it runs under, and the machine's own, the hypervisor's
 # included.

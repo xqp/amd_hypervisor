@@ -258,6 +258,16 @@ pub const DIMM: bool = !cfg!(feature = "dimm");
 /// path.
 pub const PCICONF_CAPTURE: bool = cfg!(feature = "pciconf-capture");
 
+/// Whether a spoofed subsystem identity is overlaid over the legacy PCI
+/// configuration ports.
+///
+/// Off unless the image is built with the `pciconf-spoof` feature. On, a read
+/// of config offset `0x2C` (Subsystem Vendor/Device ID) through the
+/// `CONFIG_ADDRESS`/`CONFIG_DATA` ports answers with a seed-derived replacement
+/// for every type-0 endpoint that is not a display controller; the GPU and
+/// every bridge are left alone so their drivers still bind.
+pub const PCICONF_SPOOF: bool = cfg!(feature = "pciconf-spoof");
+
 /// Whether the guest is trusted with the machine: the memory commands of the
 /// debugging interface may address the physical memory of the guest it runs
 /// under, and the machine's own with no tables in between, which includes the

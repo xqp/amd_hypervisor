@@ -13,6 +13,7 @@ members = [
     "crates/drivers/amdgpu",
     "crates/drivers/dimm",
     "crates/drivers/dsn",
+    "crates/drivers/subsys",
     "crates/drivers/ethernet",
     "crates/drivers/nvidia",
     "crates/drivers/nvme",
@@ -132,6 +133,7 @@ display = { path = "crates/display" }
 amdgpu = { path = "crates/drivers/amdgpu" }
 dimm = { path = "crates/drivers/dimm" }
 dsn = { path = "crates/drivers/dsn" }
+subsys = { path = "crates/drivers/subsys" }
 ethernet = { path = "crates/drivers/ethernet" }
 emulate = { path = "crates/emulate" }
 exits = { path = "crates/exits" }

@@ -34,6 +34,13 @@ impl Ports for Native {
         if config::PCICONF_CAPTURE {
             crate::pciconf::observe_input(port, width);
         }
+        // Overlay a spoofed subsystem identity over the subsystem doubleword;
+        // every other configuration read still passes through to hardware.
+        if config::PCICONF_SPOOF
+            && let Some(value) = crate::pciconf::overlay_input(port, width)
+        {
+            return value;
+        }
         #[cfg(feature = "overlay")]
         if let Some(value) = overlay::io_input(port, width) {
             return value;

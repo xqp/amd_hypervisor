@@ -33,6 +33,14 @@
     accesses (ports 0xCF8/0xCFC) are logged by bus/device/function/offset in the
     hypervisor log (read with hv-log) without being changed. Reconnaissance for
     config-space spoofing; off in every other build.
+
+.EXAMPLE
+    .\scripts\deploy-usb.ps1 -PciconfSpoof
+    Builds with the pciconf-spoof feature: a read of config offset 0x2C
+    (subsystem IDs) through the legacy ports (0xCF8/0xCFC) answers with a
+    seed-derived replacement for every type-0 endpoint that is not a display
+    controller. The GPU and bridges keep their real identity so their drivers
+    still bind. Off in every other build.
 #>
 [CmdletBinding()]
 param(
@@ -48,6 +56,7 @@ param(
     [switch]$TrustedGuest,
     [switch]$PmuPassthrough,
     [switch]$PciconfCapture,
+    [switch]$PciconfSpoof,
     [switch]$WithTools,
     [switch]$ShutdownTask
 )
@@ -232,6 +241,7 @@ try {
     if ($TrustedGuest) { $features.Add('hv-core/trusted-guest') }
     if ($PmuPassthrough) { $features.Add('hv-core/pmu-passthrough') }
     if ($PciconfCapture) { $features.Add('hv-core/pciconf-capture') }
+    if ($PciconfSpoof)   { $features.Add('hv-core/pciconf-spoof') }
 
     $profileDir = if ($DebugBuild) { 'debug' } else { 'release' }
     $cargoArgs = New-Object System.Collections.Generic.List[string]

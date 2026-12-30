@@ -473,7 +473,26 @@ fn prepare_partition(
 ) -> Result<(), CoreError> {
     publish_idle_states(partition, acpi, described);
     exits::pciconf::intercept(partition);
+    #[cfg(feature = "pciconf-spoof")]
+    arm_pciconf_spoof(pci);
     install_overlay(pci, partition, handoff)
+}
+
+/// Builds the subsystem-identity overlay table from the PCI topology and
+/// installs it, so a read of config offset `0x2C` over the legacy ports answers
+/// with a spoofed board for every type-0 endpoint that is not a display
+/// controller.
+#[cfg(feature = "pciconf-spoof")]
+fn arm_pciconf_spoof(pci: &Pci) {
+    let targets: alloc::vec::Vec<(u16, u32)> = subsys::targets(pci)
+        .iter()
+        .map(|target| (target.key, target.subsystem))
+        .collect();
+    info!(
+        "pciconf: subsystem overlay armed for {} function(s)",
+        targets.len()
+    );
+    exits::pciconf::arm(&targets);
 }
 
 /// Publishes the machine's idle states as its namespace describes them — none
