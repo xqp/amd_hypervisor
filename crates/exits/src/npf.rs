@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use descriptors::Vector;
 use emulate::{EmulateError, Fault, Outcome as Performed, Watched};
-use log::{error, trace};
+use log::{error, trace, warn};
 use memory::NestedTables;
 use nested::Nested;
 use npt::{Outcome, RegionTag};
@@ -290,13 +290,19 @@ fn unaddressable(gpa: u64) -> Flow {
 /// resolving the address, and a region nothing answers for, are both above
 /// this.
 ///
-/// Reported when the count doubles, and counted always. The shapes that reach
-/// here are ones a guest can execute in a loop, so a line per access through a
-/// serial port with interrupts masked would be a worse denial of service than
-/// the halt this replaces — while a line for the first alone leaves every later
-/// one invisible, which is what made a guest quietly dropping thousands of its
-/// own accesses look like a guest that had dropped one. Doubling bounds the
-/// output at one line per bit of the counter for the life of the machine.
+/// Reported when the count doubles, up to a ceiling, and counted always. The
+/// shapes that reach here are ones a guest can execute in a loop, so a line per
+/// access through a serial port with interrupts masked would be a worse denial
+/// of service than the halt this replaces — while a line for the first alone
+/// leaves every later one invisible, which is what made a guest quietly
+/// dropping thousands of its own accesses look like a guest that had dropped
+/// one. Doubling bounds the output to one line per bit of the counter; a guest
+/// in a tight loop (a driver polling a trapped register, say) reaches the
+/// [`REPORTED`] ceiling in milliseconds, so the report stops there and the line
+/// at the ceiling says it is the last, leaving the quiet that follows reading
+/// as settled rather than hung. Logged at warning level: dropping the access
+/// and resuming is this hypervisor's architected answer to one real hardware
+/// would answer with unpredictable data, not a fault of its own.
 pub(crate) fn unserviceable(
     vcpu: &mut Vcpu,
     partition: &Partition,
@@ -309,11 +315,15 @@ pub(crate) fn unserviceable(
         return raise(vcpu, fault, deliver);
     }
     let seen = UNSERVICEABLE.fetch_add(1, Ordering::Relaxed) + 1;
-    if seen.is_power_of_two() {
-        error!(
+    if seen <= REPORTED && seen.is_power_of_two() {
+        let ending = if seen == REPORTED {
+            ", the last of these this machine will report"
+        } else {
+            ", and the next line comes when that doubles"
+        };
+        warn!(
             "exits: the access to {gpa:#x} could not be performed: {error}; dropping it and \
-             stepping the guest past it — {seen} so far on this machine, and the next line comes \
-             when that doubles"
+             stepping the guest past it — {seen} so far on this machine{ending}"
         );
     }
     step_over(vcpu, partition, running, deliver)
@@ -326,6 +336,14 @@ pub(crate) fn unserviceable(
 /// guest cannot turn the rest into a stall, and that the rest are still
 /// counted.
 static UNSERVICEABLE: AtomicU64 = AtomicU64::new(0);
+
+/// The dropped-access count at which the doubling report falls silent.
+///
+/// A power of two, so the `is_power_of_two` gate fires exactly on it and the
+/// closing line is emitted. Twelve doublings is enough to make a burst's
+/// pattern plain while a guest hammering a trapped register in a loop cannot
+/// keep the log doubling for the life of the machine.
+const REPORTED: u64 = 4096;
 
 /// Gives the guest an exception its own instruction earned.
 ///
