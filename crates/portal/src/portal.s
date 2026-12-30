@@ -66,6 +66,7 @@ pulzar_portal_start:
     mov rbp, rsp
     and rsp, -16
     call pulzar_portal_modify_variable
+    call pulzar_portal_modify_setupmode
     mov rsp, rbp
     pop rbp
 
@@ -293,6 +294,101 @@ pulzar_portal_variable_complete:
     mov ecx, {VARIABLE_FAILURE_STALL}
     call qword ptr [rax + {BOOT_STALL}]
 .Lvariable_return:
+    add rsp, 64
+    pop rbx
+    ret
+
+// The second read, of firmware's SetupMode variable, into its own one-use
+// page. An exact copy of the SecureBoot read above in shape and contract —
+// its own two relocated call sites, its own output page, the same RBX flag
+// and failure path — differing only in which variable name it hands
+// GetVariable. The host answers these notifications against a separate
+// transaction and shadows the byte to SetupMode's own replacement.
+pulzar_portal_modify_setupmode:
+    push rbx
+    sub rsp, 64
+    xor ebx, ebx
+    mov qword ptr [rsp + 40], 0
+
+    // AllocatePages(AnyPages, BootServicesData, VARIABLE_PAGES, &page).
+    lea r11, [rip + pulzar_portal_data]
+    mov rax, [r11 + {SYSTEM_TABLE}]
+    mov rax, [rax + {SYSTEM_BOOT_SERVICES}]
+    mov ecx, {ALLOCATE_ANY_PAGES}
+    mov edx, {BOOT_SERVICES_DATA}
+    mov r8d, {VARIABLE_PAGES}
+    lea r9, [rsp + 40]
+    call qword ptr [rax + {BOOT_ALLOCATE_PAGES}]
+    test rax, rax
+    jnz .Lsetupmode_failed
+
+    mov rcx, [rsp + 40]
+    mov byte ptr [rcx], 0
+    mov rdx, {SETUPMODE_ARM}
+    xor eax, eax
+.globl pulzar_portal_setupmode_arm
+pulzar_portal_setupmode_arm:
+    vmmcall
+    test rax, rax
+    jnz .Lsetupmode_failed_free
+
+    // GetVariable(SetupModeName, VendorGuid, NULL, &DataSize, Page). Same
+    // vendor as the first read; only the name differs.
+    lea r11, [rip + pulzar_portal_data]
+    mov rax, [r11 + {SYSTEM_TABLE}]
+    mov rax, [rax + {SYSTEM_RUNTIME_SERVICES}]
+    lea rcx, [r11 + {SETUPMODE_NAME}]
+    lea rdx, [r11 + {VARIABLE_VENDOR}]
+    xor r8d, r8d
+    mov qword ptr [rsp + 48], {VARIABLE_DATA_BYTES}
+    lea r9, [rsp + 48]
+    mov r10, [rsp + 40]
+    mov [rsp + 32], r10
+    call qword ptr [rax + {RUNTIME_GET_VARIABLE}]
+
+    mov rcx, rax
+    mov r8, [rsp + 48]
+    test rcx, rcx
+    setne bl
+    cmp r8, {VARIABLE_DATA_BYTES}
+    je .Lsetupmode_complete
+    mov ebx, 1
+.Lsetupmode_complete:
+    mov rdx, {SETUPMODE_COMPLETE}
+    xor eax, eax
+.globl pulzar_portal_setupmode_complete
+pulzar_portal_setupmode_complete:
+    vmmcall
+    test rax, rax
+    jz .Lsetupmode_free
+.Lsetupmode_failed_free:
+    mov ebx, 1
+.Lsetupmode_free:
+    lea r11, [rip + pulzar_portal_data]
+    mov rax, [r11 + {SYSTEM_TABLE}]
+    mov rax, [rax + {SYSTEM_BOOT_SERVICES}]
+    mov rcx, [rsp + 40]
+    mov edx, {VARIABLE_PAGES}
+    call qword ptr [rax + {BOOT_FREE_PAGES}]
+    test rax, rax
+    jnz .Lsetupmode_failed
+    test ebx, ebx
+    jz .Lsetupmode_return
+.Lsetupmode_failed:
+    lea r11, [rip + pulzar_portal_data]
+    mov rax, [r11 + {SYSTEM_TABLE}]
+    mov rcx, [rax + {SYSTEM_CON_OUT}]
+    test rcx, rcx
+    jz .Lsetupmode_stall
+    lea rdx, [r11 + {VARIABLE_FAILURE_MESSAGE}]
+    call qword ptr [rcx + {CONSOLE_OUTPUT_STRING}]
+.Lsetupmode_stall:
+    lea r11, [rip + pulzar_portal_data]
+    mov rax, [r11 + {SYSTEM_TABLE}]
+    mov rax, [rax + {SYSTEM_BOOT_SERVICES}]
+    mov ecx, {VARIABLE_FAILURE_STALL}
+    call qword ptr [rax + {BOOT_STALL}]
+.Lsetupmode_return:
     add rsp, 64
     pop rbx
     ret

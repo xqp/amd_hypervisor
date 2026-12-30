@@ -61,6 +61,10 @@ const BOOT_SERVICES_SIGNATURE: u64 = u64::from_le_bytes(*b"BOOTSERV");
 /// NUL-terminated name passed to firmware's `GetVariable`.
 const VARIABLE_NAME: [u16; b"SecureBoot\0".len()] = ascii_utf16(b"SecureBoot\0");
 
+/// NUL-terminated name of the second read, under the same vendor. `SetupMode`
+/// is shadowed to `0` so it agrees with a `SecureBoot` forced to `1`.
+const SETUPMODE_NAME: [u16; b"SetupMode\0".len()] = ascii_utf16(b"SetupMode\0");
+
 /// NUL-terminated console warning for any failed variable transaction.
 const VARIABLE_FAILURE_MESSAGE: [u16;
     b"pulzar: EFI variable cache modification failed; continuing boot.\r\n\0".len()] =
@@ -208,6 +212,8 @@ impl Portal {
         let callsite = match notification {
             Notification::VariableArm => &raw const pulzar_portal_variable_arm,
             Notification::VariableComplete => &raw const pulzar_portal_variable_complete,
+            Notification::SetupModeArm => &raw const pulzar_portal_setupmode_arm,
+            Notification::SetupModeComplete => &raw const pulzar_portal_setupmode_complete,
             _ => return false,
         };
         let offset = callsite as usize - &raw const pulzar_portal_start as usize;
@@ -378,6 +384,7 @@ impl Portal {
                 loader_state: LoaderState::Pending as u64,
                 variable_vendor: VariableVendor::GLOBAL_VARIABLE.0,
                 variable_name: VARIABLE_NAME,
+                setupmode_name: SETUPMODE_NAME,
                 variable_failure_message: VARIABLE_FAILURE_MESSAGE,
                 variable_reserved: 0,
             });
@@ -446,6 +453,13 @@ pub enum Notification {
     /// protections before replying, then return zero in `RAX` for success or
     /// nonzero for failure. The guest frees the page only after this reply.
     VariableComplete = u64::from_le_bytes(*b"VAR DONE"),
+    /// Arms the second read (`SetupMode`) into its own dedicated page, with the
+    /// same contract as [`Self::VariableArm`] but recognized at its own
+    /// relocated call site.
+    SetupModeArm = u64::from_le_bytes(*b"SETUPARM"),
+    /// Completes the second read (`SetupMode`), with the same contract as
+    /// [`Self::VariableComplete`] but at its own relocated call site.
+    SetupModeComplete = u64::from_le_bytes(*b"SETUPDON"),
 }
 
 impl Notification {
@@ -460,6 +474,8 @@ impl Notification {
             value if value == Self::StartReturned as u64 => Some(Self::StartReturned),
             value if value == Self::VariableArm as u64 => Some(Self::VariableArm),
             value if value == Self::VariableComplete as u64 => Some(Self::VariableComplete),
+            value if value == Self::SetupModeArm as u64 => Some(Self::SetupModeArm),
+            value if value == Self::SetupModeComplete as u64 => Some(Self::SetupModeComplete),
             _ => None,
         }
     }
@@ -548,8 +564,9 @@ struct Parameters {
     loader_state: u64,
     variable_vendor: Guid,
     variable_name: [u16; VARIABLE_NAME.len()],
+    setupmode_name: [u16; SETUPMODE_NAME.len()],
     variable_failure_message: [u16; VARIABLE_FAILURE_MESSAGE.len()],
-    variable_reserved: u32,
+    variable_reserved: u64,
 }
 
 /// Offset in the parameter page where the exact `BootServices` snapshot begins.
@@ -586,6 +603,8 @@ unsafe extern "C" {
     static pulzar_portal_start: u8;
     static pulzar_portal_variable_arm: u8;
     static pulzar_portal_variable_complete: u8;
+    static pulzar_portal_setupmode_arm: u8;
+    static pulzar_portal_setupmode_complete: u8;
     static pulzar_portal_data: u8;
     static pulzar_portal_end: u8;
 }
@@ -598,6 +617,7 @@ core::arch::global_asm!(
     ORIGINAL_EXIT_BOOT_SERVICES = const offset_of!(Parameters, original_exit_boot_services),
     LOADER_STATE = const offset_of!(Parameters, loader_state),
     VARIABLE_NAME = const offset_of!(Parameters, variable_name),
+    SETUPMODE_NAME = const offset_of!(Parameters, setupmode_name),
     VARIABLE_VENDOR = const offset_of!(Parameters, variable_vendor),
     VARIABLE_FAILURE_MESSAGE = const offset_of!(Parameters, variable_failure_message),
     PARAMETERS_SIZE = const size_of::<Parameters>(),
@@ -624,6 +644,8 @@ core::arch::global_asm!(
     BOOT_SERVICES_DATA = const MemoryType::BOOT_SERVICES_DATA.0,
     VARIABLE_ARM = const Notification::VariableArm as u64,
     VARIABLE_COMPLETE = const Notification::VariableComplete as u64,
+    SETUPMODE_ARM = const Notification::SetupModeArm as u64,
+    SETUPMODE_COMPLETE = const Notification::SetupModeComplete as u64,
     VARIABLE_DATA_BYTES = const VARIABLE_DATA_BYTES,
     VARIABLE_PAGES = const VARIABLE_PAGES,
     VARIABLE_FAILURE_STALL = const VARIABLE_FAILURE_STALL,
@@ -711,8 +733,9 @@ mod tests {
             offset_of!(Parameters, variable_vendor)
                 + size_of::<Guid>()
                 + size_of_val(&VARIABLE_NAME)
+                + size_of_val(&SETUPMODE_NAME)
                 + size_of_val(&VARIABLE_FAILURE_MESSAGE)
-                + size_of::<u32>()
+                + size_of::<u64>()
         );
         assert_eq!(BOOT_SERVICES_COPY_OFFSET, size_of::<Parameters>());
         assert!(
@@ -733,6 +756,14 @@ mod tests {
             (
                 Notification::VariableComplete,
                 &raw const pulzar_portal_variable_complete,
+            ),
+            (
+                Notification::SetupModeArm,
+                &raw const pulzar_portal_setupmode_arm,
+            ),
+            (
+                Notification::SetupModeComplete,
+                &raw const pulzar_portal_setupmode_complete,
             ),
         ] {
             let offset = callsite as usize - start;
@@ -931,6 +962,7 @@ mod tests {
                 loader_state: LoaderState::Pending as u64,
                 variable_vendor: VariableVendor::GLOBAL_VARIABLE.0,
                 variable_name: VARIABLE_NAME,
+                setupmode_name: SETUPMODE_NAME,
                 variable_failure_message: VARIABLE_FAILURE_MESSAGE,
                 variable_reserved: 0,
             });

@@ -101,7 +101,11 @@ pub(crate) struct Firmware {
     portal: Portal,
     boot: Boot,
     stage: Stage,
+    /// The `SecureBoot` read, shadowed to answer `1` (enabled).
     variable: Variable,
+    /// The `SetupMode` read, shadowed to answer `0` (not in setup) so it stays
+    /// consistent with the spoofed `SecureBoot`.
+    setupmode: Variable,
 }
 
 impl Firmware {
@@ -111,7 +115,8 @@ impl Firmware {
             portal,
             boot,
             stage: Stage::Portal,
-            variable: Variable::new(),
+            variable: Variable::new(1),
+            setupmode: Variable::new(0),
         }
     }
 
@@ -136,9 +141,12 @@ impl Firmware {
     ) -> Result<Flow, Stray> {
         let marker = vcpu.registers().rdx;
         match Notification::from_bits(marker) {
-            Some(notification @ (Notification::VariableArm | Notification::VariableComplete)) => {
-                self.variable_notification(vcpu, partition, interrupts, completed, notification)
-            }
+            Some(
+                notification @ (Notification::VariableArm
+                | Notification::VariableComplete
+                | Notification::SetupModeArm
+                | Notification::SetupModeComplete),
+            ) => self.variable_notification(vcpu, partition, interrupts, completed, notification),
             Some(Notification::LoaderUnloaded) => self.loader(vcpu, true, interrupts, completed),
             Some(Notification::LoaderSkipped) => self.loader(vcpu, false, interrupts, completed),
             Some(Notification::ExitSucceeded) => {
@@ -191,13 +199,25 @@ impl Firmware {
                 "an EFI variable notification outside its bootstrap portal call site",
             ));
         }
-        let result = match notification {
-            Notification::VariableArm if self.variable.ready() => {
-                self.variable.arm(vcpu, partition)
+        // Each variable has its own relocated call sites and its own attempt,
+        // so the notification selects which one it belongs to.
+        let variable = match notification {
+            Notification::VariableArm | Notification::VariableComplete => &mut self.variable,
+            Notification::SetupModeArm | Notification::SetupModeComplete => &mut self.setupmode,
+            _ => {
+                return Err(Stray::OutOfOrder(
+                    "a notification that is not an EFI variable transaction",
+                ));
             }
-            Notification::VariableComplete if self.variable.running() => {
-                self.variable
-                    .complete(partition, vcpu.registers().rcx, vcpu.registers().r8)
+        };
+        let result = match notification {
+            Notification::VariableArm | Notification::SetupModeArm if variable.ready() => {
+                variable.arm(vcpu, partition)
+            }
+            Notification::VariableComplete | Notification::SetupModeComplete
+                if variable.running() =>
+            {
+                variable.complete(partition, vcpu.registers().rcx, vcpu.registers().r8)
             }
             _ => {
                 return Err(Stray::OutOfOrder(
@@ -224,7 +244,11 @@ impl Firmware {
     /// guest's memory is nothing a device description can be found for — the
     /// answer has to come from what armed the trap.
     pub(crate) fn variable_fault(&mut self, vcpu: &Vcpu, partition: &Partition) -> Option<Flow> {
-        self.variable.fault(vcpu, partition)
+        // The fault lands on at most one of the two output pages; whichever is
+        // not armed answers `None` and the other is tried.
+        self.variable
+            .fault(vcpu, partition)
+            .or_else(|| self.setupmode.fault(vcpu, partition))
     }
 
     /// Gives back a temporary output page before stopping or resetting a
@@ -233,7 +257,11 @@ impl Firmware {
     /// A trap that cannot be given back is not a state the guest can be
     /// entered again for, so `false` here ends the guest.
     pub(crate) fn cancel_variable(&mut self, partition: &Partition) -> bool {
-        match self.variable.cancel(partition) {
+        // Both temporary output pages are given back; either failing ends the
+        // guest, and both are attempted before reporting.
+        let secureboot = self.variable.cancel(partition);
+        let setupmode = self.setupmode.cancel(partition);
+        match secureboot.and(setupmode) {
             Ok(()) => true,
             Err(error) => {
                 leaving!("exits: EFI variable output page cleanup failed: {error}");
@@ -254,7 +282,7 @@ impl Firmware {
         // The copy protocol lives entirely inside StartImage, which no EBS
         // hook can be called through, so a loader notification while it runs
         // is not the portal talking.
-        if self.stage != Stage::Portal || self.variable.running() {
+        if self.stage != Stage::Portal || self.variable.running() || self.setupmode.running() {
             return Err(Stray::OutOfOrder(
                 "a duplicate or out-of-order loader notification",
             ));
@@ -363,7 +391,7 @@ impl Firmware {
         // The copy lives and dies inside StartImage, before any attempt to
         // leave the boot services reaches the wrapper at all; `Running` here
         // can therefore only describe a call that was not the portal's.
-        if self.variable.running() {
+        if self.variable.running() || self.setupmode.running() {
             return Err(Stray::OutOfOrder(
                 "ExitBootServices succeeding during an EFI variable transaction",
             ));

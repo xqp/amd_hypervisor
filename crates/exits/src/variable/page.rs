@@ -11,7 +11,7 @@ use paging::{DirectMap, as_usize, chunk};
 use partition::Partition;
 use x86_64::{PhysAddr, structures::paging::PhysFrame};
 
-use super::{REPLACEMENT, VariableError};
+use super::VariableError;
 
 /// The complete contents of the one source page being detached.
 type Page = [u8; as_usize(chunk::FRAME_SIZE)];
@@ -25,6 +25,8 @@ pub(super) struct Shadow {
     /// The frame that page is carried by, the copied contents with the one
     /// byte set.
     frame: PhysAddr,
+    /// The value the detached byte was set to, read back to confirm the copy.
+    replacement: u8,
 }
 
 impl Shadow {
@@ -55,7 +57,7 @@ impl Shadow {
             // is the one the guest's own copy would have reached.
             physical.read(self.source, &mut source)?;
             physical.read(buffer, &mut output)?;
-            let verified = source[0] == REPLACEMENT && output[0] == REPLACEMENT;
+            let verified = source[0] == self.replacement && output[0] == self.replacement;
             if !verified {
                 warn!(
                     "exits: EFI variable readback differs (source {:#x}, output {:#x})",
@@ -75,7 +77,11 @@ impl Shadow {
 /// tables named it is given back, and one the tables already name is kept,
 /// with [`super::VariableError::Published`] telling the caller that stopping
 /// the guest is the only safe answer.
-pub(super) fn replace(partition: &Partition, source: PhysAddr) -> Result<Shadow, VariableError> {
+pub(super) fn replace(
+    partition: &Partition,
+    source: PhysAddr,
+    replacement: u8,
+) -> Result<Shadow, VariableError> {
     let page = source.align_down(chunk::FRAME_SIZE);
     if cpu::online_count() != 1 {
         return Err(VariableError::Source { address: source });
@@ -111,7 +117,7 @@ pub(super) fn replace(partition: &Partition, source: PhysAddr) -> Result<Shadow,
     let (frame, change) = paging::with(|space| {
         let frame = space.frames().allocate(0)?;
         let address = frame.start_address();
-        if let Err(error) = initialize(partition, space.direct_map(), frame, source) {
+        if let Err(error) = initialize(partition, space.direct_map(), frame, source, replacement) {
             space.frames().release(frame, 0)?;
             return Err(error);
         }
@@ -132,7 +138,11 @@ pub(super) fn replace(partition: &Partition, source: PhysAddr) -> Result<Shadow,
     partition
         .barrier(change)
         .map_err(VariableError::Published)?;
-    Ok(Shadow { source, frame })
+    Ok(Shadow {
+        source,
+        frame,
+        replacement,
+    })
 }
 
 /// Fills an unpublished frame from guest RAM before changing the one byte.
@@ -141,6 +151,7 @@ fn initialize(
     window: DirectMap,
     frame: PhysFrame,
     source: PhysAddr,
+    replacement: u8,
 ) -> Result<(), VariableError> {
     let mut contents = window.ptr::<Page>(frame.start_address())?;
     // SAFETY: the caller just allocated this complete frame and has not
@@ -150,14 +161,14 @@ fn initialize(
     let contents = unsafe { contents.as_mut() };
     partition
         .with_physical(|physical| physical.read(source.align_down(chunk::FRAME_SIZE), contents))?;
-    patch(contents, source);
+    patch(contents, source, replacement);
     Ok(())
 }
 
 /// The physical address contributes only its in-page byte offset.
-fn patch(contents: &mut Page, source: PhysAddr) {
+fn patch(contents: &mut Page, source: PhysAddr, replacement: u8) {
     let offset = as_usize(source.as_u64() % chunk::FRAME_SIZE);
-    contents[offset] = REPLACEMENT;
+    contents[offset] = replacement;
 }
 
 #[cfg(test)]
@@ -167,7 +178,10 @@ mod tests {
     use paging::{as_usize, chunk};
     use x86_64::PhysAddr;
 
-    use super::{Page, REPLACEMENT, patch};
+    use super::{Page, patch};
+
+    /// A nonzero, non-default byte so the test proves the argument is used.
+    const REPLACEMENT: u8 = 0xA5;
 
     #[test]
     fn only_the_addressed_byte_changes_and_the_original_snapshot_is_untouched() {
@@ -180,7 +194,7 @@ mod tests {
         for offset in [0, 1, chunk::FRAME_SIZE / 2, chunk::FRAME_SIZE - 1] {
             let mut shadow = original;
             let source = PhysAddr::new(chunk::CHUNK_SIZE + offset);
-            patch(&mut shadow, source);
+            patch(&mut shadow, source, REPLACEMENT);
             for (index, (&before, &after)) in original.iter().zip(&shadow).enumerate() {
                 assert_eq!(
                     after,

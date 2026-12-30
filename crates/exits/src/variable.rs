@@ -32,12 +32,13 @@ mod page;
 
 use page::Shadow;
 
-/// What the cache page's one shadowed byte reads back as.
-const REPLACEMENT: u8 = 1;
-
 /// The bootstrap portal's single variable-copy attempt.
 #[derive(Debug)]
 pub(crate) struct Variable {
+    /// What this attempt's one shadowed byte reads back as — the value the
+    /// variable it shadows is made to answer (`SecureBoot` → `1`, `SetupMode`
+    /// → `0`).
+    replacement: u8,
     /// What the attempt may be asked to do next.
     phase: Phase,
     /// The output page the portal named, from its arm notification on.
@@ -62,9 +63,11 @@ enum Phase {
 }
 
 impl Variable {
-    /// An attempt that has not yet been made.
-    pub(crate) const fn new() -> Self {
+    /// An attempt that has not yet been made, which will shadow its variable's
+    /// byte to `replacement`.
+    pub(crate) const fn new(replacement: u8) -> Self {
         Self {
+            replacement,
             phase: Phase::Ready,
             buffer: None,
             trap: None,
@@ -140,7 +143,7 @@ impl Variable {
             warn!("exits: EFI variable output page could not be restored: {error}");
             return Some(Flow::Leave);
         }
-        match source.and_then(|source| page::replace(partition, source)) {
+        match source.and_then(|source| page::replace(partition, source, self.replacement)) {
             Ok(shadow) => self.shadow = Some(shadow),
             Err(error) => {
                 warn!("exits: EFI variable cache source could not be modified: {error}");
@@ -344,7 +347,7 @@ mod tests {
 
     #[test]
     fn a_new_attempt_is_neither_running_nor_modified() {
-        let variable = Variable::new();
+        let variable = Variable::new(1);
         assert!(variable.ready());
         assert!(!variable.running());
         assert!(variable.shadow.is_none());
