@@ -35,8 +35,40 @@ impl Profile {
     }
 }
 
-/// Build options for staging the UEFI boot media.
+/// An optional `hv-core` feature a staged build can switch on.
 #[derive(Clone, Copy)]
+pub enum Feature {
+    /// The virtual TPM (`hv-core/vtpm`).
+    Vtpm,
+    /// The guest-invisible live overlay HUD (`hv-core/overlay`).
+    Overlay,
+    /// Trusting the guest with the machine's memory (`hv-core/trusted-guest`).
+    TrustedGuest,
+    /// Leaving the performance counters to the guest
+    /// (`hv-core/pmu-passthrough`).
+    PmuPassthrough,
+    /// Observing legacy PCI configuration accesses (`hv-core/pciconf-capture`).
+    PciconfCapture,
+    /// Spoofing a subsystem identity over legacy PCI config
+    /// (`hv-core/pciconf-spoof`).
+    PciconfSpoof,
+}
+
+impl Feature {
+    /// The `cargo build --features` argument this switches on.
+    const fn flag(self) -> &'static str {
+        match self {
+            Self::Vtpm => "hv-core/vtpm",
+            Self::Overlay => "hv-core/overlay",
+            Self::TrustedGuest => "hv-core/trusted-guest",
+            Self::PmuPassthrough => "hv-core/pmu-passthrough",
+            Self::PciconfCapture => "hv-core/pciconf-capture",
+            Self::PciconfSpoof => "hv-core/pciconf-spoof",
+        }
+    }
+}
+
+/// Build options for staging the UEFI boot media.
 pub struct Options {
     /// Guest OS target for `hv-loader`.
     pub os: Guest,
@@ -44,10 +76,8 @@ pub struct Options {
     pub profile: Profile,
     /// Compile every log record out of both images.
     pub silent: bool,
-    /// Build `hv-core` with its virtual TPM.
-    pub vtpm: bool,
-    /// Build `hv-core` with its guest-invisible live overlay HUD.
-    pub overlay: bool,
+    /// Optional `hv-core` features to switch on for this build.
+    pub features: Vec<Feature>,
 }
 
 /// Compiles the UEFI crates and repopulates `dist/esp/` from scratch,
@@ -59,7 +89,7 @@ pub struct Options {
 /// `log` is compiled once for the build and either would do it: a flag whose
 /// effect depends on feature unification is one that stops working the moment
 /// the dependency graph changes.
-pub fn stage(options: Options) -> Result<PathBuf> {
+pub fn stage(options: &Options) -> Result<PathBuf> {
     let root = paths::workspace_root()?;
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut build = Command::new(cargo);
@@ -81,11 +111,8 @@ pub fn stage(options: Options) -> Result<PathBuf> {
     } else if options.os == Guest::Cachyos {
         build.args(["--features", "hv-loader/cachyos-guest"]);
     }
-    if options.vtpm {
-        build.args(["--features", "hv-core/vtpm"]);
-    }
-    if options.overlay {
-        build.args(["--features", "hv-core/overlay"]);
+    for feature in &options.features {
+        build.args(["--features", feature.flag()]);
     }
     if options.silent {
         let features: Vec<String> = IMAGES

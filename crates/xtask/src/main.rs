@@ -69,6 +69,20 @@ enum Cli {
         /// Build pulzar with its guest-invisible live overlay HUD.
         #[arg(long, conflicts_with = "no_hypervisor")]
         overlay: bool,
+        /// Build pulzar trusting its guest with the machine's memory.
+        #[arg(long, conflicts_with = "no_hypervisor")]
+        trusted_guest: bool,
+        /// Build pulzar leaving the machine's performance counters to the
+        /// guest.
+        #[arg(long, conflicts_with = "no_hypervisor")]
+        pmu_passthrough: bool,
+        /// Build pulzar observing the guest's legacy PCI configuration
+        /// accesses.
+        #[arg(long, conflicts_with = "no_hypervisor")]
+        pciconf_capture: bool,
+        /// Build pulzar spoofing a subsystem identity over legacy PCI config.
+        #[arg(long, conflicts_with = "no_hypervisor")]
+        pciconf_spoof: bool,
         /// Give the guest no debug console and no serial port at all.
         ///
         /// What a machine with no serial header presents, which is the machine
@@ -158,12 +172,16 @@ fn main() -> Result<()> {
             overlay,
         } => {
             let os = if windows { Guest::Windows } else { Guest::None };
-            esp::stage(esp::Options {
+            let features = if overlay {
+                vec![esp::Feature::Overlay]
+            } else {
+                Vec::new()
+            };
+            esp::stage(&esp::Options {
                 os,
                 profile: esp::Profile::from_release(release),
                 silent,
-                vtpm: false,
-                overlay,
+                features,
             })
             .map(|_| ())
         }
@@ -178,6 +196,10 @@ fn main() -> Result<()> {
             silent,
             vtpm,
             overlay,
+            trusted_guest,
+            pmu_passthrough,
+            pciconf_capture,
+            pciconf_spoof,
             no_console,
             serial_log,
             no_hypervisor,
@@ -193,7 +215,14 @@ fn main() -> Result<()> {
             let layering = if no_hypervisor {
                 vm::Layering::Bare
             } else {
-                vm::Layering::Hypervisor { vtpm, overlay }
+                vm::Layering::Hypervisor {
+                    vtpm,
+                    overlay,
+                    trusted_guest,
+                    pmu_passthrough,
+                    pciconf_capture,
+                    pciconf_spoof,
+                }
             };
             let boot = if boot_menu {
                 vm::Boot::Menu

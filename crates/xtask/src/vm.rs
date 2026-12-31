@@ -133,6 +133,14 @@ pub enum Layering {
         vtpm: bool,
         /// Build the guest-invisible live overlay HUD into the hypervisor.
         overlay: bool,
+        /// Build the hypervisor trusting its guest with the machine's memory.
+        trusted_guest: bool,
+        /// Build the hypervisor leaving the machine's counters to the guest.
+        pmu_passthrough: bool,
+        /// Build the hypervisor observing the guest's legacy PCI config reads.
+        pciconf_capture: bool,
+        /// Build the hypervisor spoofing a subsystem identity over PCI config.
+        pciconf_spoof: bool,
     },
     /// Boot the guest disk directly. Nothing is built, because nothing of
     /// pulzar's is used.
@@ -168,13 +176,40 @@ pub fn run(
         )?),
     };
     let esp = match layering {
-        Layering::Hypervisor { vtpm, overlay } => Some(esp::stage(esp::Options {
-            os,
-            profile: esp::Profile::from_release(release),
-            silent,
+        Layering::Hypervisor {
             vtpm,
             overlay,
-        })?),
+            trusted_guest,
+            pmu_passthrough,
+            pciconf_capture,
+            pciconf_spoof,
+        } => {
+            let mut features = Vec::new();
+            if vtpm {
+                features.push(esp::Feature::Vtpm);
+            }
+            if overlay {
+                features.push(esp::Feature::Overlay);
+            }
+            if trusted_guest {
+                features.push(esp::Feature::TrustedGuest);
+            }
+            if pmu_passthrough {
+                features.push(esp::Feature::PmuPassthrough);
+            }
+            if pciconf_capture {
+                features.push(esp::Feature::PciconfCapture);
+            }
+            if pciconf_spoof {
+                features.push(esp::Feature::PciconfSpoof);
+            }
+            Some(esp::stage(&esp::Options {
+                os,
+                profile: esp::Profile::from_release(release),
+                silent,
+                features,
+            })?)
+        }
         Layering::Bare => {
             println!("booting {} with no hypervisor in front of it", os.label());
             None
