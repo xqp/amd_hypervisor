@@ -98,19 +98,34 @@ pub fn snapshot_log(dst: &mut [u8]) -> (usize, u64) {
 /// of the global log ring buffer without allocating or copying into a staging
 /// buffer.
 pub fn with_snapshot<R>(f: impl FnOnce(&[u8], &[u8], u64) -> R) -> R {
+    with_snapshot_since(0, |first, second, total, _lost| f(first, second, total))
+}
+
+/// Invokes `f` with the chronological `(first, second, total_written, lost)`
+/// slices of the log written after `cursor` — the `total_written` a streaming
+/// reader last consumed — without allocating or copying into a staging buffer.
+///
+/// `lost` is how many bytes written after `cursor` had already been
+/// overwritten and so are in neither slice; it is non-zero only when a reader
+/// fell far enough behind that the ring wrapped past its cursor. A `cursor` at
+/// or beyond `total_written` yields empty slices, so a caller streams by
+/// passing back the `total_written` of its previous call.
+pub fn with_snapshot_since<R>(cursor: u64, f: impl FnOnce(&[u8], &[u8], u64, u64) -> R) -> R {
     let ring = RING.lock();
-    let available = usize::try_from(ring.total)
-        .unwrap_or(RING_BYTES)
-        .min(RING_BYTES);
-    if available == 0 {
-        return f(&[], &[], ring.total);
+    let total = ring.total;
+    let in_ring = usize::try_from(total).unwrap_or(RING_BYTES).min(RING_BYTES);
+    let since = total.saturating_sub(cursor);
+    let want = usize::try_from(since).unwrap_or(RING_BYTES).min(in_ring);
+    let lost = since - want as u64;
+    if want == 0 {
+        return f(&[], &[], total, lost);
     }
-    let start = (ring.head + RING_BYTES - available) % RING_BYTES;
-    let first_len = (RING_BYTES - start).min(available);
+    let start = (ring.head + RING_BYTES - want) % RING_BYTES;
+    let first_len = (RING_BYTES - start).min(want);
     let first = &ring.buf[start..start + first_len];
-    let rest = available - first_len;
+    let rest = want - first_len;
     let second = &ring.buf[..rest];
-    f(first, second, ring.total)
+    f(first, second, total, lost)
 }
 
 #[cfg(test)]

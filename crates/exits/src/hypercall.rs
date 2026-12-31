@@ -58,13 +58,13 @@ use hypercall::{
     ABSENT, Answer, ApicDump, Arguments, Avic, AvicFlags, BANK_SLOTS, ClockSource, Command,
     DebtKind, Decoded, Dump, DumpHeader, Emulated, EmulatedFlags, Exits, GuestFlags, Header,
     Hypercalls, InjectBlock, InjectEvent, InjectResult, KprobeDump, KprobeInstall, LOGICAL_ENTRIES,
-    LVT_ENTRIES, LogDump, LogPresent, MACHINE_CODES, MAX_EVENTS, MAX_PROCESSES, MachineDump,
-    MachinePresent, Memory, Mode, NESTED_CODES, NestedBlock, NestedCounts, NestedDump, NestedExits,
-    NestedFormat, NestedGuest, NestedPresent, NestedSlot, NtosDump, NtosLayout, NtosLevel,
-    NtosPresent, NtosProcess, NtosTracking, PAGE_BYTES, PHYSICAL_ENTRIES, Present, Real, RealFlags,
-    Request, SOURCES, SPARSE_CODES, STATUSES, SlotFlags, SourceState, SparseCount, Startup, Status,
-    Time, TimeFlags, TimerMode, UNKNOWN, VtpmDump, VtpmNv, VtpmNvPresent, VtpmPresent, Wire,
-    XhciDump, XhciList,
+    LVT_ENTRIES, LogDump, LogPresent, LogRequest, MACHINE_CODES, MAX_EVENTS, MAX_PROCESSES,
+    MachineDump, MachinePresent, Memory, Mode, NESTED_CODES, NestedBlock, NestedCounts, NestedDump,
+    NestedExits, NestedFormat, NestedGuest, NestedPresent, NestedSlot, NtosDump, NtosLayout,
+    NtosLevel, NtosPresent, NtosProcess, NtosTracking, PAGE_BYTES, PHYSICAL_ENTRIES, Present, Real,
+    RealFlags, Request, SOURCES, SPARSE_CODES, STATUSES, SlotFlags, SourceState, SparseCount,
+    Startup, Status, Time, TimeFlags, TimerMode, UNKNOWN, VtpmDump, VtpmNv, VtpmNvPresent,
+    VtpmPresent, Wire, XhciDump, XhciList,
 };
 use log::trace;
 use memory::{Linear, NestedTables, Viewed, Written};
@@ -1212,6 +1212,7 @@ fn log_dump(
     tables: Option<NestedTables>,
     request: Request,
 ) -> Status {
+    let input = request.input;
     copy_out(
         vcpu,
         partition,
@@ -1219,7 +1220,18 @@ fn log_dump(
         request,
         size_of::<LogDump>(),
         |buffer| {
-            serial::with_snapshot(|first, second, total_written| {
+            // A reader streams by naming what it has already consumed; a one-
+            // shot reader (or an older one that sends no input) names nothing
+            // and is given everything the ring still holds.
+            let cursor = match input {
+                Some(region) => {
+                    let mut bytes = [0u8; size_of::<LogRequest>()];
+                    buffer.fetch(region.address, &mut bytes)?;
+                    LogRequest::from_wire(&bytes).cursor
+                }
+                None => 0,
+            };
+            serial::with_snapshot_since(cursor, |first, second, total_written, lost| {
                 let len = (first.len() + second.len()).min(hypercall::LOG_DUMP_BYTES);
                 let first_len = first.len().min(len);
                 let second_len = (len - first_len).min(second.len());
@@ -1228,9 +1240,10 @@ fn log_dump(
                     reason = "len is bounded by LOG_DUMP_BYTES (16 MiB), which fits in u32"
                 )]
                 let len_u32 = len as u32;
-                let mut meta = [0u8; 16];
+                let mut meta = [0u8; 24];
                 meta[0..8].copy_from_slice(&total_written.to_le_bytes());
-                meta[8..12].copy_from_slice(&len_u32.to_le_bytes());
+                meta[8..16].copy_from_slice(&lost.to_le_bytes());
+                meta[16..20].copy_from_slice(&len_u32.to_le_bytes());
                 buffer.section(offset_of!(LogDump, total_written), &meta)?;
                 let bytes_off = offset_of!(LogDump, bytes);
                 if first_len > 0 {

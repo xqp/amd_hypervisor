@@ -82,7 +82,7 @@ pub use crate::{
         vtpm_dump, vtpm_nv_read, xhci_dump, xhci_enumerate, xhci_inject,
     },
     kprobe::{KPROBE_SLOTS, KprobeDump, KprobeInstall, KprobeKind, KprobePresent, KprobeSlot},
-    log_dump::{LOG_DUMP_BYTES, LogDump, LogPresent},
+    log_dump::{LOG_DUMP_BYTES, LogDump, LogPresent, LogRequest},
     machine::{
         ClockSource, Exits, Hypercalls, MACHINE_CODES, MachineDump, MachinePresent, Memory,
         NestedExits, SPARSE_CODES, SparseCount, Time, TimeFlags,
@@ -358,7 +358,7 @@ impl Command {
     pub const fn takes_input(self) -> bool {
         matches!(
             self,
-            Self::XHCI_INJECT | Self::NTOS_INITIALIZE | Self::KPROBE_INSTALL
+            Self::XHCI_INJECT | Self::NTOS_INITIALIZE | Self::KPROBE_INSTALL | Self::LOG_DUMP
         )
     }
 
@@ -370,6 +370,7 @@ impl Command {
             Self::XHCI_INJECT => InjectBlock::HEADER_BYTES as u64,
             Self::NTOS_INITIALIZE => size_of::<NtosLayout>() as u64,
             Self::KPROBE_INSTALL => size_of::<KprobeInstall>() as u64,
+            Self::LOG_DUMP => size_of::<LogRequest>() as u64,
             _ => 0,
         }
     }

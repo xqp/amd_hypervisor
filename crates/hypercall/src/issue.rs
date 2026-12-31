@@ -26,8 +26,8 @@ use core::arch::asm;
 
 use crate::{
     ApicDump, Arguments, Command, Dump, InjectBlock, InjectResult, KprobeDump, KprobeInstall,
-    LogDump, MachineDump, NestedDump, NtosDump, NtosLayout, NtosTracking, Status, VtpmDump, VtpmNv,
-    XhciDump, XhciList,
+    LogDump, LogRequest, MachineDump, NestedDump, NtosDump, NtosLayout, NtosTracking, Status,
+    VtpmDump, VtpmNv, XhciDump, XhciList,
 };
 
 /// Asks for everything the calling processor's interrupt controllers hold.
@@ -227,9 +227,25 @@ pub fn kprobe_dump(into: &mut KprobeDump) -> Answer {
     copy_out(Command::KPROBE_DUMP, into)
 }
 
-/// Snapshots the hypervisor's in-memory log ring buffer into `into`.
-pub fn log_dump(into: &mut LogDump) -> Answer {
-    copy_out(Command::LOG_DUMP, into)
+/// Snapshots the hypervisor's in-memory log ring buffer into `into`, returning
+/// only the bytes written after `cursor`.
+///
+/// Pass `cursor` zero for everything the ring still holds. To stream, pass back
+/// the [`LogDump::total_written`] of the previous call: each call then returns
+/// only what was logged since, and [`LogDump::lost`] reports any gap the reader
+/// fell behind by.
+pub fn log_dump(into: &mut LogDump, cursor: u64) -> Answer {
+    let request = LogRequest { cursor };
+    let arguments = Arguments::with_input(
+        core::ptr::from_mut(into) as u64,
+        size_of::<LogDump>() as u64,
+        core::ptr::from_ref(&request) as u64,
+        size_of::<LogRequest>() as u64,
+    );
+    // SAFETY: `into` is a live mutable borrow for the whole call and `request`
+    // a live shared one, both properly aligned, and `LogDump` and `LogRequest`
+    // implement `Wire` with no padding.
+    unsafe { issue(Command::LOG_DUMP, arguments) }
 }
 
 /// Issues `command`, whose answer is a `D`, into the borrowed `into`.

@@ -97,7 +97,7 @@ use x86_64::instructions::interrupts;
 
 #[cfg(feature = "efifb")]
 use crate::efifb::{Canvas, Cursor, Efifb};
-pub use crate::ring::{RING_BYTES, snapshot_log, with_snapshot};
+pub use crate::ring::{RING_BYTES, snapshot_log, with_snapshot, with_snapshot_since};
 use crate::{debugcon::Debugcon, uart::Uart};
 
 /// Most verbose level that gets logged.
