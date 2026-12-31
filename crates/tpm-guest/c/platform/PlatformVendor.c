@@ -3,20 +3,11 @@
 // What the TPM reports of who made it and which version it is.
 //
 // These are reported by the platform and not compiled into the TPM, because a
-// platform's identity is its own. They are the identifiers the reference
-// implementation's platform reports.
+// platform's identity is its own. The values this TPM reports are configured
+// in <TpmConfiguration/TpmPlatformVendor.h>; this file only reports them.
 
 #include "Tpm.h"
-
-#define MANUFACTURER    "AMD "
-#define VENDOR_STRING_1 "AMD "
-#define VENDOR_STRING_2 "\0\0\0\0"
-#define VENDOR_STRING_3 "\0\0\0\0"
-#define VENDOR_STRING_4 "\0\0\0\0"
-#define FIRMWARE_V1     (0x0003005E)
-#define FIRMWARE_V2     (0x00020005)
-#define SVN             10
-#define MAX_SVN         255
+#include <TpmConfiguration/TpmPlatformVendor.h>
 
 // The four characters, as the number the TPM reports them as.
 static uint32_t StringToUint32(const char s[4])
@@ -85,5 +76,5 @@ LIB_EXPORT uint16_t _plat__GetTpmFirmwareMaxSvn(void)
 // Return the TPM Type returned by TPM_PT_VENDOR_TPM_TYPE.
 LIB_EXPORT uint32_t _plat__GetTpmType(void)
 {
-    return 1;
+    return TPM_TYPE;
 }
