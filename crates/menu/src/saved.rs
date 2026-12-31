@@ -14,7 +14,7 @@
 
 use core::fmt::{self, Display, Formatter};
 
-use handoff::Switches;
+use handoff::{LogFilter, Switches};
 use log::warn;
 use thiserror::Error;
 use uefi_raw::Guid;
@@ -79,6 +79,9 @@ pub struct Saved {
     /// The switches turned off. What is not named in the file is on, which is
     /// how the image was built.
     pub off: Switches,
+    /// The log filter this boot goes with, or the unchosen default where the
+    /// file names none, in which case the image keeps its built-in level.
+    pub log: LogFilter,
 }
 
 /// Why no guest can be started without somebody choosing one.
@@ -114,6 +117,10 @@ impl Saved {
         let (name, value) = (name.trim(), value.trim());
         if name == "guest" {
             self.guest = Some(guest(value)?);
+            return Some(());
+        }
+        if name == "log" {
+            self.log = LogFilter::parse(value)?;
             return Some(());
         }
         let switch = Switches::all().iter().find(|&each| key(each) == name)?;
@@ -163,6 +170,9 @@ impl Display for Saved {
             };
             writeln!(f, "{} = {value}", key(switch))?;
         }
+        if self.log.base().is_some() {
+            writeln!(f, "log = {}", self.log)?;
+        }
         Ok(())
     }
 }
@@ -209,7 +219,7 @@ mod tests {
 
     use alloc::string::ToString;
 
-    use handoff::Switches;
+    use handoff::{LogFilter, Switches};
     use uefi_raw::{Guid, guid};
 
     use super::{Guest, Kind, Saved, Unresolved, key};
@@ -249,23 +259,31 @@ mod tests {
                 partition: None,
             }),
         ] {
-            let saved = Saved {
-                guest,
-                off: Switches::PMU | Switches::XHCI,
-            };
-            assert_eq!(Saved::parse(&saved.to_string()), saved);
+            for log in [
+                LogFilter::default(),
+                LogFilter::parse("debug").unwrap(),
+                LogFilter::parse("info vtpm=debug").unwrap(),
+            ] {
+                let saved = Saved {
+                    guest,
+                    off: Switches::PMU | Switches::XHCI,
+                    log,
+                };
+                assert_eq!(Saved::parse(&saved.to_string()), saved);
+            }
         }
     }
 
     #[test]
     fn a_line_that_means_nothing_costs_only_itself() {
         let text = "# by hand\n\nguest = beos\nguest = windows nonsense\navic = maybe\n\
-                    turbo = on\nnested\n  pmu=off  \r\n";
+                    turbo = on\nnested\n  pmu=off  \r\nlog = loud\n";
         assert_eq!(
             Saved::parse(text),
             Saved {
                 guest: None,
                 off: Switches::PMU,
+                log: LogFilter::default(),
             }
         );
     }
@@ -290,6 +308,7 @@ mod tests {
                 partition,
             }),
             off: Switches::empty(),
+            log: LogFilter::default(),
         };
         assert_eq!(chosen(Some(SECOND)).resolve(&guests, Kind::Ubuntu), Ok(1));
         assert_eq!(
@@ -303,6 +322,7 @@ mod tests {
         let saved = Saved {
             guest: Some(on(Kind::Limine, FIRST)),
             off: Switches::empty(),
+            log: LogFilter::default(),
         };
         assert_eq!(
             saved.resolve(&[on(Kind::Windows, SECOND)], Kind::Windows),

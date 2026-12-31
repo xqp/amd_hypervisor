@@ -22,6 +22,7 @@
 
 #![no_std]
 
+mod logfilter;
 mod switches;
 
 use core::ffi::c_void;
@@ -29,7 +30,10 @@ use core::ffi::c_void;
 use thiserror::Error;
 use uefi_raw::{Handle, table::system::SystemTable};
 
-pub use crate::switches::{OFFER_SECTION, Offer, Switches};
+pub use crate::{
+    logfilter::{Level, LogFilter, TARGET_LEN},
+    switches::{OFFER_SECTION, Offer, Switches},
+};
 
 /// Layout the loader and the hypervisor image must agree on.
 ///
@@ -205,6 +209,13 @@ pub struct Handoff {
     /// Only those the image offered mean anything: it goes without whatever it
     /// was built without, whatever is said here.
     pub switches: u32,
+
+    /// The [`LogFilter`] this boot goes with: the base log level and, where
+    /// one was chosen, a module raised or lowered to its own level.
+    ///
+    /// The all-zero default is "no filter chosen", and the image keeps its
+    /// built-in level.
+    pub log: LogFilter,
 }
 
 /// A linear frame buffer's geometry, as firmware's console described it.
@@ -270,7 +281,7 @@ impl Handoff {
     pub const MAGIC: u64 = u64::from_le_bytes(*b"PULZARH1");
 
     /// Current protocol version.
-    pub const VERSION: u32 = 11;
+    pub const VERSION: u32 = 12;
 
     /// Validates `ptr` and borrows the handoff behind it.
     ///

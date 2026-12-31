@@ -47,7 +47,7 @@ use alloc::vec::Vec;
 use core::{arch::asm, convert::Infallible, ptr::NonNull};
 
 use clock::Wall;
-use handoff::{Handoff, OFFER_SECTION, Offer, Switches};
+use handoff::{Handoff, LogFilter, OFFER_SECTION, Offer, Switches};
 use log::{error, info, warn};
 use menu::{Guest, Menu, Saved};
 use paging::{
@@ -271,6 +271,7 @@ fn boot(
         boot_wall,
         screen,
         switches: chosen.switches,
+        log: chosen.log,
         nv,
     };
     let handoff = publish(&space, inputs, firmware)?;
@@ -298,6 +299,7 @@ fn boot(
 struct Chosen {
     guest: Found,
     switches: Switches,
+    log: LogFilter,
 }
 
 /// The switches the hypervisor image offers, out of its own file.
@@ -364,11 +366,15 @@ fn choose(offered: Switches) -> Result<Chosen, LoaderError> {
         Some(answer) => answer,
         None => (saved.resolve(&guests, firmware::BUILT_FOR)?, saved),
     };
+    // Apply the log filter before the handoff is built, so the loader's own
+    // records from here on obey what this boot chose, as the hypervisor's will.
+    serial::set_filter(saved.log);
     let switches = offered.difference(saved.off);
     info!("loader: booting with {switches:?} of {offered:?}");
     Ok(Chosen {
         guest: found[guest],
         switches,
+        log: saved.log,
     })
 }
 
@@ -404,6 +410,8 @@ fn ask(
             guest: Some(guests[guest]),
             // What this image does not offer stays as it was, for one that does.
             off: saved.off.difference(offered) | offered.difference(menu.switches()),
+            // The menu does not edit the log filter; it is kept as it was.
+            log: saved.log,
         };
         if refused || answer == *saved {
             break Some((guest, answer));
@@ -507,6 +515,7 @@ struct HandoffInputs {
     boot_wall: Option<Wall>,
     screen: handoff::Framebuffer,
     switches: Switches,
+    log: LogFilter,
     /// Where the TPM's saved NV memory was read to and how large, or nothing
     /// where there was none to read.
     nv: Option<(PhysAddr, u64)>,
@@ -684,6 +693,7 @@ fn publish(
         boot_wall,
         screen,
         switches,
+        log,
         nv,
     } = inputs;
     let (nv_base, nv_size) = nv.map_or((0, 0), |(base, size)| (base.as_u64(), size));
@@ -731,6 +741,7 @@ fn publish(
         nv_base,
         nv_size,
         switches: switches.bits(),
+        log,
     };
 
     let pointer = identity_ptr::<FirmwareContext>(context)?;

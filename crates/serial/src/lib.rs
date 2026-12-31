@@ -85,14 +85,13 @@ mod uart;
 use core::sync::atomic::AtomicU64;
 use core::{
     fmt::{Arguments, Display, Formatter, Write},
-    sync::atomic::{AtomicBool, AtomicU16, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering},
     time::Duration,
 };
 
+use handoff::{Level, LogFilter, TARGET_LEN};
 use log::{LevelFilter, Log, Metadata, Record};
-#[cfg(feature = "efifb")]
-use spin::Once;
-use spin::{Mutex, MutexGuard};
+use spin::{Mutex, MutexGuard, Once};
 use thiserror::Error;
 use x86_64::instructions::interrupts;
 
@@ -134,6 +133,109 @@ const _: () = assert!(
     log::STATIC_MAX_LEVEL as usize == LevelFilter::Off as usize,
     "the quiet feature must switch log's static maximum level off, not this crate's"
 );
+
+/// The base level [`set_filter`] chose, as [`LevelFilter`]'s discriminant, or
+/// [`FILTER_UNSET`] for the build default [`MAX_LEVEL`].
+static FILTER_BASE: AtomicU8 = AtomicU8::new(FILTER_UNSET);
+
+/// [`FILTER_BASE`] before [`set_filter`] has chosen a base.
+const FILTER_UNSET: u8 = u8::MAX;
+
+/// The one target [`set_filter`] raised, published at most once. Absent until a
+/// filter that names a target is chosen.
+static FILTER_TARGET: Once<TargetFilter> = Once::new();
+
+/// A module prefix filtered at its own level, apart from the base.
+struct TargetFilter {
+    /// The prefix bytes, `len` of them.
+    name: [u8; TARGET_LEN],
+    /// How many of `name` are the prefix.
+    len: usize,
+    /// The level records under the prefix are filtered at.
+    level: LevelFilter,
+}
+
+impl TargetFilter {
+    /// Whether `target` begins with this prefix.
+    fn matches(&self, target: &str) -> bool {
+        target.as_bytes().starts_with(&self.name[..self.len])
+    }
+}
+
+/// Applies a [`LogFilter`] to the logger: a base level for every record and,
+/// where the filter names one, a module prefix at its own level.
+///
+/// Call it once, during bring-up, before another processor runs: the target is
+/// published once and read without a lock on the logging path thereafter. It
+/// does nothing where no filter was chosen, or under `quiet`, where every
+/// record is compiled out and the static maximum is `Off`.
+pub fn set_filter(filter: LogFilter) {
+    let Some(base) = filter.base() else {
+        return;
+    };
+    if cfg!(feature = "quiet") {
+        return;
+    }
+    let base = level_filter(base);
+    FILTER_BASE.store(base as u8, Ordering::Relaxed);
+    let mut ceiling = base;
+    if let Some((name, level)) = filter.target() {
+        let level = level_filter(level);
+        let bytes = name.as_bytes();
+        // `LogFilter::target` bounds the name to `TARGET_LEN`.
+        let mut stored = [0; TARGET_LEN];
+        stored[..bytes.len()].copy_from_slice(bytes);
+        FILTER_TARGET.call_once(|| TargetFilter {
+            name: stored,
+            len: bytes.len(),
+            level,
+        });
+        ceiling = ceiling.max(level);
+    }
+    // The facade drops anything above its maximum before the logger is asked,
+    // so the ceiling must admit the loudest the filter wants, and the per-target
+    // refinement below holds the rest to the base.
+    log::set_max_level(ceiling);
+}
+
+/// The level a record of `target` is filtered at: the raised target's level
+/// where it matches, otherwise the base, and [`MAX_LEVEL`] until a filter is
+/// chosen.
+fn effective_level(target: &str) -> LevelFilter {
+    if let Some(filter) = FILTER_TARGET.get()
+        && filter.matches(target)
+    {
+        return filter.level;
+    }
+    match FILTER_BASE.load(Ordering::Relaxed) {
+        FILTER_UNSET => MAX_LEVEL,
+        byte => level_filter_from_discriminant(byte),
+    }
+}
+
+/// The `log` level filter a [`Level`] names.
+fn level_filter(level: Level) -> LevelFilter {
+    match level {
+        Level::Off => LevelFilter::Off,
+        Level::Error => LevelFilter::Error,
+        Level::Warn => LevelFilter::Warn,
+        Level::Info => LevelFilter::Info,
+        Level::Debug => LevelFilter::Debug,
+        Level::Trace => LevelFilter::Trace,
+    }
+}
+
+/// The level filter a stored [`LevelFilter`] discriminant holds.
+fn level_filter_from_discriminant(byte: u8) -> LevelFilter {
+    match byte {
+        0 => LevelFilter::Off,
+        1 => LevelFilter::Error,
+        2 => LevelFilter::Warn,
+        3 => LevelFilter::Info,
+        4 => LevelFilter::Debug,
+        _ => LevelFilter::Trace,
+    }
+}
 
 /// The output all log records funnel through, behind the lock that keeps each
 /// core's lines whole. `None` until [`init`] chooses one.
@@ -441,7 +543,7 @@ impl Display for Uptime {
 
 impl Log for SerialLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.level() <= MAX_LEVEL
+        metadata.level() <= effective_level(metadata.target())
     }
 
     fn log(&self, record: &Record<'_>) {

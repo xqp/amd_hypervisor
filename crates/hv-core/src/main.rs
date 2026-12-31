@@ -164,6 +164,9 @@ extern "efiapi" fn efi_main(argument: *const c_void) -> Status {
             halt()
         }
     };
+    // First of all, so every record of bring-up obeys the filter this boot
+    // chose rather than the built-in default.
+    serial::set_filter(handoff.log);
     // Before bring-up, because every step of it may ask what this boot goes with.
     config::choose(Switches::from_bits_truncate(handoff.switches));
     match bring_up(handoff) {
