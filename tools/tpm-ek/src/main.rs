@@ -5,23 +5,26 @@
 //! host's TPM stack chooses to expose, and the former reports the RSA EK alone.
 //! This tool bypasses them entirely: it asks the hypervisor for the vTPM's whole
 //! NV memory over [`hypercall::vtpm_nv_read`] — the same channel `tpm-nv` uses —
-//! and then parses the endorsement keys and their certificates straight out of
-//! those bytes.
+//! and then parses the endorsement material straight out of those bytes.
 //!
-//! The persistent EKs are stored in NV as marshalled TPM objects, so their
-//! public areas sit in the block verbatim. We anchor on the 32-byte TCG EK
-//! authorization policy (`PolicyA`), which both EK templates carry, and read the
-//! key material at the fixed offsets the pulzar EK templates define:
-//! - RSA EK (handle `0x81010001`): 256-byte modulus, emitted as a PEM public
-//!   key ready for `openssl x509 -force_pubkey` when minting the RSA EK cert.
-//! - ECC EK (handle `0x81010002`): the P-256 public point, printed as hex.
+//! The persistent EKs are stored in NV as TPM objects, so their public areas sit
+//! in the block. We anchor on the 32-byte TCG EK authorization policy
+//! (`PolicyA`), which both EK templates carry, read the object type just before
+//! it to tell RSA (`0x81010001`) from ECC (`0x81010002`), and extract the key:
+//! - RSA EK: 256-byte modulus, emitted as a PEM public key ready for
+//!   `openssl x509 -force_pubkey` when minting the RSA EK cert.
+//! - ECC EK: the P-256 public point, printed as hex.
+//!
+//! When the anchor does not resolve a key, a layout scan reports where `PolicyA`
+//! and the persistent-object handles actually sit and hex-dumps a window around
+//! each, so the stored format can be read off directly.
 //!
 //! The EK certificates live in defined NV indices (`0x01C00002` for RSA,
 //! `0x01C0000A` for ECC) as raw X.509 DER, so we scan the block for DER
 //! certificate structures and report each one's size.
 //!
 //! Usage:
-//! - `tpm-ek` — print a report of the EKs and any EK certificates found.
+//! - `tpm-ek` — print a report of the EKs, any EK certificates, and the layout.
 //! - `tpm-ek -o <path>` / `--output <path>` — also write the RSA EK public key
 //!   PEM to `<path>` (for the EK-certificate two-pass).
 
@@ -54,6 +57,9 @@ const ALG_RSA: [u8; 2] = [0x00, 0x01];
 /// `TPM_ALG_ECC`, the two type bytes before an ECC EK's name algorithm.
 const ALG_ECC: [u8; 2] = [0x00, 0x23];
 
+/// The persistent EK handles, labelled.
+const EK_HANDLES: [(&str, u32); 2] = [("RSA EK", 0x8101_0001), ("ECC EK", 0x8101_0002)];
+
 fn main() -> ExitCode {
     let output_path = match parse_args(env::args().skip(1)) {
         Ok(path) => path,
@@ -69,62 +75,53 @@ fn main() -> ExitCode {
     };
     let block = &nv.block[..];
 
-    let mut rsa_pem: Option<String> = None;
-    let mut found_rsa = false;
-    let mut found_ecc = false;
-
     println!("vTPM endorsement keys (read straight from NV, no OS TPM stack):");
     println!();
 
-    let mut at = 0;
-    while let Some(rel) = find(&block[at..], &POLICY_A) {
-        let anchor = at + rel;
-        at = anchor + POLICY_A.len();
-        // The public area runs type(2) nameAlg(2) attributes(4) then the 2-byte
-        // authPolicy size that precedes PolicyA, so the type is 10 bytes before
-        // the policy's first byte.
+    let policy_hits = find_all(block, &POLICY_A);
+    let mut rsa_pem: Option<String> = None;
+    let mut found_ecc = false;
+
+    // Fast path: anchor on PolicyA and read the key at the template offsets.
+    for &anchor in &policy_hits {
         let Some(type_at) = anchor.checked_sub(10) else {
             continue;
         };
         let type_bytes = &block[type_at..type_at + 2];
-        if type_bytes == ALG_RSA && !found_rsa {
-            found_rsa = true;
-            // params are 14 bytes (sym 6, scheme 2, keyBits 2, exponent 4), then
-            // the unique size (2) precedes the 256-byte modulus.
+        if type_bytes == ALG_RSA && rsa_pem.is_none() {
+            // params: sym 6, scheme 2, keyBits 2, exponent 4 = 14; then unique
+            // size 2, then the 256-byte modulus.
             let modulus_at = anchor + POLICY_A.len() + 14 + 2;
             if let Some(modulus) = block.get(modulus_at..modulus_at + 256) {
-                println!("  RSA EK  (handle 0x81010001): 2048-bit, modulus:");
+                println!("  RSA EK  (0x81010001): 2048-bit, modulus at {modulus_at:#06x}:");
                 print_hex_indented(modulus);
                 rsa_pem = Some(rsa_public_key_pem(modulus));
                 println!();
             }
         } else if type_bytes == ALG_ECC && !found_ecc {
-            found_ecc = true;
-            // params are 12 bytes (sym 6, scheme 2, curve 2, kdf 2), then the
-            // point: x (size 2 + 32), y (size 2 + 32).
+            // params: sym 6, scheme 2, curve 2, kdf 2 = 12; then point x (size 2
+            // + 32) and y (size 2 + 32).
             let x_at = anchor + POLICY_A.len() + 12 + 2;
             let y_at = x_at + 32 + 2;
             if let (Some(x), Some(y)) = (block.get(x_at..x_at + 32), block.get(y_at..y_at + 32)) {
-                println!("  ECC EK  (handle 0x81010002): NIST P-256, public point:");
-                print!("    X = ");
-                println!("{}", hex(x));
-                print!("    Y = ");
-                println!("{}", hex(y));
+                found_ecc = true;
+                println!("  ECC EK  (0x81010002): NIST P-256, public point:");
+                println!("    X = {}", hex(x));
+                println!("    Y = {}", hex(y));
                 println!();
             }
         }
     }
 
-    if !found_rsa {
-        println!("  RSA EK  (handle 0x81010001): NOT FOUND in NV");
-        println!("    -> ProvisionRsaEk did not persist a key; the RSA path likely failed.");
-        println!();
+    if rsa_pem.is_none() {
+        println!("  RSA EK  (0x81010001): not resolved from a PolicyA anchor");
     }
     if !found_ecc {
-        println!("  ECC EK  (handle 0x81010002): NOT FOUND in NV");
-        println!();
+        println!("  ECC EK  (0x81010002): not resolved from a PolicyA anchor");
     }
+    println!();
 
+    layout_scan(block, &policy_hits);
     report_certs(block);
 
     if let Some(pem) = rsa_pem {
@@ -140,11 +137,43 @@ fn main() -> ExitCode {
             print!("{pem}");
         }
     } else if output_path.is_some() {
-        eprintln!("tpm-ek: no RSA EK found, so no PEM was written");
+        eprintln!("tpm-ek: no RSA EK resolved, so no PEM was written");
         return ExitCode::FAILURE;
     }
 
     ExitCode::SUCCESS
+}
+
+/// Reports where `PolicyA` and the persistent-object handles sit, then hex-dumps
+/// a window around each anchor so the stored object layout can be read off.
+fn layout_scan(block: &[u8], policy_hits: &[usize]) {
+    println!("Layout scan (to pin the stored object format):");
+    println!("  PolicyA anchor: {}", offsets(policy_hits));
+    let mut windows: Vec<usize> = policy_hits.to_vec();
+    for (label, handle) in EK_HANDLES {
+        let be = find_all(block, &handle.to_be_bytes());
+        let le = find_all(block, &handle.to_le_bytes());
+        println!("  {label} handle {handle:#010x}: big-endian {} / little-endian {}",
+            offsets(&be), offsets(&le));
+        windows.extend(be);
+        windows.extend(le);
+    }
+    windows.sort_unstable();
+    windows.dedup();
+    if !windows.is_empty() {
+        println!();
+        println!("  hex windows (16 bytes before each anchor, 112 after):");
+        for &off in windows.iter().take(8) {
+            let start = off.saturating_sub(16);
+            let end = (off + 112).min(block.len());
+            println!("    @ {off:#06x}:");
+            for row in (start..end).step_by(32) {
+                let row_end = (row + 32).min(end);
+                println!("      {row:#06x}  {}", hex(&block[row..row_end]));
+            }
+        }
+    }
+    println!();
 }
 
 /// Reads the whole NV block out of the hypervisor, retrying while the TPM is
@@ -207,18 +236,41 @@ fn report_certs(block: &[u8]) {
     }
     if count == 0 {
         println!("  none found");
-        println!("    -> No EK certificate is provisioned; Get-TpmEndorsementKeyInfo will stay");
-        println!("       empty. Run the EK-cert two-pass and rebuild.");
     }
     println!();
 }
 
-/// Finds the first occurrence of `needle` in `haystack`.
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+/// Every offset at which `needle` occurs in `haystack`.
+fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
+    let mut hits = Vec::new();
     if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
+        return hits;
     }
-    (0..=haystack.len() - needle.len()).find(|&i| &haystack[i..i + needle.len()] == needle)
+    let mut i = 0;
+    while i + needle.len() <= haystack.len() {
+        if &haystack[i..i + needle.len()] == needle {
+            hits.push(i);
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    hits
+}
+
+/// Formats a list of offsets for the layout report.
+fn offsets(hits: &[usize]) -> String {
+    if hits.is_empty() {
+        return "none".to_owned();
+    }
+    let mut s = String::new();
+    for (n, off) in hits.iter().enumerate() {
+        if n > 0 {
+            s.push_str(", ");
+        }
+        let _ = write!(s, "{off:#06x}");
+    }
+    s
 }
 
 /// Lower-case hex of `bytes`, no separators.
