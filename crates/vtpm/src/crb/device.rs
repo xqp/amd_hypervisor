@@ -45,7 +45,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use acpi::StartMethod;
 use hypercall::{InterfaceFlags, UNKNOWN, VtpmCommands, VtpmInterface};
-use log::info;
+use log::debug;
 use paging::{DirectMap, Frames, as_usize, chunk::FRAME_SIZE};
 use spin::Mutex;
 use tpm::regs::{Control, Locality, LocalityState};
@@ -54,6 +54,7 @@ use x86_64::PhysAddr;
 use crate::{
     Enclave, FAILURE_RESPONSE, VtpmError,
     crb::{
+        command::Named,
         geometry::Geometry,
         registers::{Model, Registers, Word},
     },
@@ -307,7 +308,7 @@ impl Device {
                 self.refuse()
             };
             let took = self.counts.finished(state.since, response);
-            info!("vtpm: command answered, response {response:#06x}, {took} ticks");
+            debug!("vtpm: command answered, response {response:#06x}, {took} ticks");
             mailbox.cancel(false);
             state.flight = None;
             state.model.finished();
@@ -338,8 +339,9 @@ impl Device {
                 self.counts.started(now, code);
                 let response = self.refuse();
                 self.counts.finished(now, response);
-                info!(
-                    "vtpm: command {code:#06x} in, refused {response:#06x} (TPM in failure mode)"
+                debug!(
+                    "vtpm: command {} in, refused {response:#06x} (TPM in failure mode)",
+                    Named(code)
                 );
             } else {
                 let sequence = mailbox.execute(
@@ -351,7 +353,7 @@ impl Device {
                     self.target,
                 );
                 self.counts.started(now, code);
-                info!("vtpm: command {code:#06x} in");
+                debug!("vtpm: command {} in", Named(code));
                 state.flight = Some(sequence);
                 state.since = now;
                 state.cancelled = false;

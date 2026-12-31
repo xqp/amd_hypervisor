@@ -8,6 +8,7 @@
 //! - [`Device`] is the interface presented, in frames of its own, and served by
 //!   a poll.
 
+mod command;
 mod device;
 pub mod geometry;
 pub mod registers;
