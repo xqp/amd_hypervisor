@@ -21,6 +21,11 @@
 //! A cancel the guest asks for while a command runs is passed on through the
 //! mailbox, where the TPM looks for it, and taken back once the command ends.
 //!
+//! Each command found started is logged with its command code, and each one
+//! answered with its response code and how long it took, so a boot's log is a
+//! trace of the commands the guest drove the TPM with. The `quiet` feature
+//! compiles those records out, as it does every other.
+//!
 //! # Failing
 //!
 //! A TPM's guest that fails runs no command again, and one that refused a
@@ -40,6 +45,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use acpi::StartMethod;
 use hypercall::{InterfaceFlags, UNKNOWN, VtpmCommands, VtpmInterface};
+use log::info;
 use paging::{DirectMap, Frames, as_usize, chunk::FRAME_SIZE};
 use spin::Mutex;
 use tpm::regs::{Control, Locality, LocalityState};
@@ -130,8 +136,8 @@ impl Counts {
     }
 
     /// Records a command found started at `since` finished now, with
-    /// `response`.
-    fn finished(&self, since: u64, response: u32) {
+    /// `response`, and answers how many ticks it took.
+    fn finished(&self, since: u64, response: u32) -> u64 {
         let now = processor::timestamp();
         let took = now.saturating_sub(since);
         self.completed.fetch_add(1, Ordering::Relaxed);
@@ -139,6 +145,7 @@ impl Counts {
         self.last_completed.store(now, Ordering::Relaxed);
         self.latency_total.fetch_add(took, Ordering::Relaxed);
         self.latency_max.fetch_max(took, Ordering::Relaxed);
+        took
     }
 
     /// The counts, as a dump reports them.
@@ -299,7 +306,8 @@ impl Device {
             } else {
                 self.refuse()
             };
-            self.counts.finished(state.since, response);
+            let took = self.counts.finished(state.since, response);
+            info!("vtpm: command answered, response {response:#06x}, {took} ticks");
             mailbox.cancel(false);
             state.flight = None;
             state.model.finished();
@@ -326,9 +334,13 @@ impl Device {
             if failed {
                 let mut header = [0; HEADER];
                 self.copy_out(self.geometry.command().at, &mut header);
-                self.counts.started(now, code_of(&header));
+                let code = code_of(&header);
+                self.counts.started(now, code);
                 let response = self.refuse();
                 self.counts.finished(now, response);
+                info!(
+                    "vtpm: command {code:#06x} in, refused {response:#06x} (TPM in failure mode)"
+                );
             } else {
                 let sequence = mailbox.execute(
                     |room| {
@@ -339,6 +351,7 @@ impl Device {
                     self.target,
                 );
                 self.counts.started(now, code);
+                info!("vtpm: command {code:#06x} in");
                 state.flight = Some(sequence);
                 state.since = now;
                 state.cancelled = false;
