@@ -1,0 +1,12 @@
+[package]
+name = "tpm-ek"
+description = "Reads the pulzar vTPM's NV memory over the hypervisor and parses the endorsement keys and EK certificates out of it directly, without any OS TPM interface"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+hypercall = { workspace = true }
+
+[lints]
+workspace = true

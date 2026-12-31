@@ -315,6 +315,20 @@ try {
             Copy-Item -Force $tpmNvSrc (Join-Path $targetRoot 'tpm-nv.exe')
             $deployed += (Join-Path $targetRoot 'tpm-nv.exe')
         }
+
+        # tpm-ek reads the EKs and EK certificates straight out of the vTPM's
+        # NV over the hypervisor, bypassing the OS TPM stack; it is how you get
+        # the RSA EK public key for the EK-certificate two-pass.
+        $tpmEkSrc = Join-Path $toolsOut 'tpm-ek.exe'
+        Write-Host "==> Baue Guest-Tool (tpm-ek)..." -ForegroundColor Cyan
+        & cargo build --release -p tpm-ek
+        if ($LASTEXITCODE -ne 0) {
+            throw "tpm-ek-Build fehlgeschlagen (Exit-Code $LASTEXITCODE)."
+        }
+        if (Test-Path $tpmEkSrc) {
+            Copy-Item -Force $tpmEkSrc (Join-Path $targetRoot 'tpm-ek.exe')
+            $deployed += (Join-Path $targetRoot 'tpm-ek.exe')
+        }
     }
 
     if ($WithTools) {

@@ -66,6 +66,7 @@ members = [
     "tools/mouse",
     "tools/ntos",
     "tools/test-crash",
+    "tools/tpm-ek",
     "tools/tpm-nv",
     "crates/tpm_test_usage"
 ]
