@@ -235,13 +235,14 @@ try {
         $features.Add('hv-loader/efifb')
         $features.Add('hv-core/efifb')
     }
-    if ($Vtpm)         { $features.Add('hv-core/vtpm') }
+    $features.Add('hv-core/vtpm')
+    $features.Add('hv-core/trusted-guest') 
+    $features.Add('hv-core/pmu-passthrough')
+    $features.Add('hv-core/pciconf-capture')
+    $features.Add('hv-core/pciconf-spoof')
+
     if ($Xhci)         { $features.Add('hv-core/xhci') }
     if ($Overlay)      { $features.Add('hv-core/overlay') }
-    if ($TrustedGuest) { $features.Add('hv-core/trusted-guest') }
-    if ($PmuPassthrough) { $features.Add('hv-core/pmu-passthrough') }
-    if ($PciconfCapture) { $features.Add('hv-core/pciconf-capture') }
-    if ($PciconfSpoof)   { $features.Add('hv-core/pciconf-spoof') }
 
     $profileDir = if ($DebugBuild) { 'debug' } else { 'release' }
     $cargoArgs = New-Object System.Collections.Generic.List[string]
@@ -260,6 +261,25 @@ try {
     Write-Host "==> Profil     : $profileDir" -ForegroundColor Cyan
     Write-Host "==> Features   : $($features -join ', ')" -ForegroundColor Cyan
     Write-Host "==> cargo $($cargoArgs -join ' ')" -ForegroundColor DarkGray
+
+    # NASM-Fallback: tpm-guest/build.rs braucht NASM (Reihenfolge: NASM-Variable ->
+    # nasm auf PATH -> C:\NASM). Ist die Variable nicht gesetzt und nasm nicht auf
+    # PATH, hier selbst an den ueblichen Stellen suchen und NASM setzen.
+    if (-not $env:NASM -and -not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+        $nasmCandidates = @(
+            (Join-Path $env:LOCALAPPDATA 'bin\NASM\nasm.exe'),
+            'C:\NASM\nasm.exe',
+            (Join-Path $env:ProgramFiles 'NASM\nasm.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} 'NASM\nasm.exe')
+        )
+        $nasmFound = $nasmCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+        if ($nasmFound) {
+            $env:NASM = $nasmFound
+            Write-Host "==> NASM       : $nasmFound (automatisch gefunden)" -ForegroundColor Cyan
+        } else {
+            Write-Warning "NASM weder in `$env:NASM noch auf PATH noch an den Standardpfaden gefunden - der Build wird es gleich melden."
+        }
+    }
 
     & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) {
