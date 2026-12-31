@@ -51,11 +51,31 @@ const POLICY_A: [u8; 32] = [
     0xFD, 0x52, 0xD7, 0x6E, 0x06, 0x52, 0x0B, 0x64, 0xF2, 0xA1, 0xDA, 0x1B, 0x33, 0x14, 0x69, 0xAA,
 ];
 
-/// `TPM_ALG_RSA`, the two type bytes before an RSA EK's name algorithm.
-const ALG_RSA: [u8; 2] = [0x00, 0x01];
+// Persistent objects are stored as the reference implementation's internal
+// `OBJECT` C struct, not in canonical wire form: integers are little-endian and
+// the `TPM2B` buffers are fixed-size (padded to their union maximum). Relative
+// to the first byte of the 32-byte PolicyA, the surrounding fields sit at:
 
-/// `TPM_ALG_ECC`, the two type bytes before an ECC EK's name algorithm.
-const ALG_ECC: [u8; 2] = [0x00, 0x23];
+/// The object type (`TPMI_ALG_PUBLIC`, little-endian), 10 bytes before `PolicyA`.
+const TYPE_BEFORE: usize = 10;
+
+/// The persistent handle (`UINT32`, little-endian), 18 bytes before `PolicyA`.
+const HANDLE_BEFORE: usize = 18;
+
+/// The `unique` buffer (modulus or point X) begins 88 bytes after `PolicyA`; its
+/// little-endian `UINT16` size sits in the two bytes just before it.
+const UNIQUE_AFTER: usize = 88;
+
+/// Each ECC coordinate sits in a fixed 48-byte slot (the build's
+/// `MAX_ECC_KEY_BYTES`), left-aligned, so point Y's 2-byte size and buffer
+/// follow point X's slot.
+const ECC_COORD_SLOT: usize = 48;
+
+/// `TPM_ALG_RSA` as the stored little-endian `UINT16`.
+const ALG_RSA: [u8; 2] = [0x01, 0x00];
+
+/// `TPM_ALG_ECC` as the stored little-endian `UINT16`.
+const ALG_ECC: [u8; 2] = [0x23, 0x00];
 
 /// The persistent EK handles, labelled.
 const EK_HANDLES: [(&str, u32); 2] = [("RSA EK", 0x8101_0001), ("ECC EK", 0x8101_0002)];
@@ -82,28 +102,36 @@ fn main() -> ExitCode {
     let mut rsa_pem: Option<String> = None;
     let mut found_ecc = false;
 
-    // Fast path: anchor on PolicyA and read the key at the template offsets.
+    // Anchor on PolicyA, confirm it is an EK persistent object by its handle,
+    // and read the public key out of the internal object layout.
     for &anchor in &policy_hits {
-        let Some(type_at) = anchor.checked_sub(10) else {
+        let (Some(type_at), Some(handle_at)) =
+            (anchor.checked_sub(TYPE_BEFORE), anchor.checked_sub(HANDLE_BEFORE))
+        else {
             continue;
         };
         let type_bytes = &block[type_at..type_at + 2];
-        if type_bytes == ALG_RSA && rsa_pem.is_none() {
-            // params: sym 6, scheme 2, keyBits 2, exponent 4 = 14; then unique
-            // size 2, then the 256-byte modulus.
-            let modulus_at = anchor + POLICY_A.len() + 14 + 2;
-            if let Some(modulus) = block.get(modulus_at..modulus_at + 256) {
-                println!("  RSA EK  (0x81010001): 2048-bit, modulus at {modulus_at:#06x}:");
+        let handle = u32::from_le_bytes([
+            block[handle_at],
+            block[handle_at + 1],
+            block[handle_at + 2],
+            block[handle_at + 3],
+        ]);
+        let unique_at = anchor + UNIQUE_AFTER;
+        if type_bytes == ALG_RSA && handle == 0x8101_0001 && rsa_pem.is_none() {
+            if let Some(modulus) = block.get(unique_at..unique_at + 256) {
+                println!("  RSA EK  (0x81010001): 2048-bit, modulus at {unique_at:#06x}:");
                 print_hex_indented(modulus);
                 rsa_pem = Some(rsa_public_key_pem(modulus));
                 println!();
             }
-        } else if type_bytes == ALG_ECC && !found_ecc {
-            // params: sym 6, scheme 2, curve 2, kdf 2 = 12; then point x (size 2
-            // + 32) and y (size 2 + 32).
-            let x_at = anchor + POLICY_A.len() + 12 + 2;
-            let y_at = x_at + 32 + 2;
-            if let (Some(x), Some(y)) = (block.get(x_at..x_at + 32), block.get(y_at..y_at + 32)) {
+        } else if type_bytes == ALG_ECC && handle == 0x8101_0002 && !found_ecc {
+            // X fills the first 32 of its 48-byte slot; Y's size and buffer
+            // follow that slot.
+            let y_at = unique_at + ECC_COORD_SLOT + 2;
+            if let (Some(x), Some(y)) =
+                (block.get(unique_at..unique_at + 32), block.get(y_at..y_at + 32))
+            {
                 found_ecc = true;
                 println!("  ECC EK  (0x81010002): NIST P-256, public point:");
                 println!("    X = {}", hex(x));
@@ -121,7 +149,9 @@ fn main() -> ExitCode {
     }
     println!();
 
-    layout_scan(block, &policy_hits);
+    if rsa_pem.is_none() || !found_ecc {
+        layout_scan(block, &policy_hits);
+    }
     report_certs(block);
 
     if let Some(pem) = rsa_pem {
