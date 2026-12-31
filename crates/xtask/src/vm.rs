@@ -147,21 +147,45 @@ pub enum Layering {
     Bare,
 }
 
+/// What [`run`] builds and boots: the guest, the profile, how it is layered
+/// and started, and where its output and log filter go.
+pub struct RunOptions<'a> {
+    /// Guest OS whose disk sits behind the boot media.
+    pub os: Guest,
+    /// Build with the release profile.
+    pub release: bool,
+    /// Whether to wait for the firmware boot menu.
+    pub boot: Boot,
+    /// Expose QEMU's guest GDB stub.
+    pub gdb: bool,
+    /// Compile every log record out of both images.
+    pub silent: bool,
+    /// Where the guest's log output goes.
+    pub console: Console,
+    /// Whether and how the hypervisor is layered in front of the guest.
+    pub layering: Layering,
+    /// The log filter to write to the staged ESP, in the loader's own form, or
+    /// `None` to leave the image's built-in level.
+    pub log: Option<&'a str>,
+}
+
 /// Builds the boot media and runs it in QEMU, optionally with a guest disk.
 ///
 /// `silent` compiles every log record out of both images, which is a strange
 /// thing to ask of a QEMU run — the debug console there costs one port write a
 /// byte — and is offered anyway, because a bare-metal image is worth being able
 /// to try under QEMU before it is written to a stick.
-pub fn run(
-    os: Guest,
-    release: bool,
-    boot: Boot,
-    gdb: bool,
-    silent: bool,
-    console: Console,
-    layering: Layering,
-) -> Result<()> {
+pub fn run(options: RunOptions<'_>) -> Result<()> {
+    let RunOptions {
+        os,
+        release,
+        boot,
+        gdb,
+        silent,
+        console,
+        layering,
+        log,
+    } = options;
     ensure!(
         matches!(layering, Layering::Hypervisor { .. }) || os != Guest::None,
         "nothing to boot: --no-hypervisor leaves only the guest disk, and --os none leaves no disk"
@@ -215,6 +239,14 @@ pub fn run(
             None
         }
     };
+    // The staging cleared the ESP, so the settings file is written fresh here,
+    // after it, where the loader reads the chosen log filter at boot.
+    if let (Some(dir), Some(log)) = (&esp, log) {
+        let settings = dir.join("pulzar.cfg");
+        fs::write(&settings, format!("log = {log}\n"))
+            .with_context(|| format!("write the log filter to {}", settings.display()))?;
+        println!("set the boot log filter to `{log}`");
+    }
     launch(&Spec {
         label: os.label(),
         esp,

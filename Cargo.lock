@@ -2521,6 +2521,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dirs",
+ "handoff",
  "ovmf-prebuilt",
  "sha2",
  "ureq",

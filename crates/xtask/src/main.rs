@@ -15,8 +15,9 @@ mod vm;
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use clap::{Parser, Subcommand, ValueEnum};
+use handoff::LogFilter;
 
 /// Task runner for building pulzar boot media and running it under QEMU.
 #[derive(Parser)]
@@ -107,6 +108,13 @@ enum Cli {
         /// is built, because nothing of pulzar's is used.
         #[arg(long)]
         no_hypervisor: bool,
+        /// Set the hypervisor's log filter for this boot: a base level and,
+        /// optionally, one module prefix raised or lowered to its own level,
+        /// as in `--log "info vtpm=debug"`. Written to pulzar.cfg on the staged
+        /// ESP, where the loader reads it. Pointless with `--silent` (records
+        /// are compiled out) and `--no-hypervisor` (nothing of pulzar's runs).
+        #[arg(long, value_name = "FILTER", conflicts_with_all = ["silent", "no_hypervisor"])]
+        log: Option<String>,
     },
 }
 
@@ -203,7 +211,22 @@ fn main() -> Result<()> {
             no_console,
             serial_log,
             no_hypervisor,
+            log,
         } => {
+            // Validated to the loader's own form here, so a typo fails fast on
+            // the host rather than being passed over at boot.
+            let log = log
+                .map(|spec| {
+                    LogFilter::parse(&spec)
+                        .map(|filter| filter.to_string())
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "--log wants `<level>` or `<level> <module>=<level>`, \
+                             e.g. `info vtpm=debug`; got {spec:?}"
+                            )
+                        })
+                })
+                .transpose()?;
             // Three ways of asking, and they collapse to one answer here so that
             // nothing downstream has to hold both a flag and a list and decide
             // which of them means what.
@@ -229,7 +252,16 @@ fn main() -> Result<()> {
             } else {
                 vm::Boot::Default
             };
-            vm::run(os, release, boot, gdb, silent, console, layering)
+            vm::run(vm::RunOptions {
+                os,
+                release,
+                boot,
+                gdb,
+                silent,
+                console,
+                layering,
+                log: log.as_deref(),
+            })
         }
     }
 }
