@@ -15,6 +15,7 @@
 #include "PlatformInternal.h"
 #include "PulzarEkCert.h"
 #include "PulzarEps.h"
+#include "PulzarRsaEkCert.h"
 
 TpmPlatformSources PlatformSources;
 
@@ -199,6 +200,167 @@ static int ProvisionEccEkCert(void)
 }
 #endif
 
+// Creates the standard TCG RSA 2048 Endorsement Key (EK Credential Profile
+// L-1) from the endorsement hierarchy and persists it at 0x81010001. This is
+// the EK Windows' Get-TpmEndorsementKeyInfo reports by default, so an OS that
+// expects an RSA EK and its certificate finds both.
+static int ProvisionRsaEk(void)
+{
+    // TPM2_CreatePrimary(TPM_RH_ENDORSEMENT, TCG L-1 RSA 2048 EK). Every byte
+    // after the 256-bit unique size is zero (the all-zero unique of the default
+    // template, then empty outsideInfo and creationPCR), so only the 93-byte
+    // prefix is spelled out and the array's tail is zero-initialized.
+    unsigned char createPrimary[355] = {
+        // Header: TPM_ST_SESSIONS, size = 355 (0x0163), TPM_CC_CreatePrimary
+        0x80, 0x02, 0x00, 0x00, 0x01, 0x63, 0x00, 0x00, 0x01, 0x31,
+        // primaryHandle = TPM_RH_ENDORSEMENT
+        0x40, 0x00, 0x00, 0x0B,
+        // authArea: size = 9, TPM_RS_PW, empty nonce/attrs/hmac
+        0x00, 0x00, 0x00, 0x09, 0x40, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00,
+        // inSensitive (empty)
+        0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
+        // inPublic: size = 314 (0x013A)
+        0x01, 0x3A,
+        // type = TPM_ALG_RSA (0x0001), nameAlg = TPM_ALG_SHA256 (0x000B)
+        0x00, 0x01, 0x00, 0x0B,
+        // objectAttributes = fixedTPM|fixedParent|sensitiveDataOrigin|adminWithPolicy|restricted|decrypt
+        0x00, 0x03, 0x00, 0xB2,
+        // authPolicy = TCG PolicyA (32 bytes)
+        0x00, 0x20,
+        0x83, 0x71, 0x97, 0x67, 0x44, 0x84, 0xB3, 0xF8,
+        0x1A, 0x90, 0xCC, 0x8D, 0x46, 0xA5, 0xD7, 0x24,
+        0xFD, 0x52, 0xD7, 0x6E, 0x06, 0x52, 0x0B, 0x64,
+        0xF2, 0xA1, 0xDA, 0x1B, 0x33, 0x14, 0x69, 0xAA,
+        // parameters: AES-128-CFB, scheme=NULL, keyBits=2048, exponent=0 (default)
+        0x00, 0x06, 0x00, 0x80, 0x00, 0x43, 0x00, 0x10, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+        // unique.rsa size = 256 (0x0100); the 256-byte modulus and the empty
+        // outsideInfo/creationPCR that follow are left zero by initialization.
+        0x01, 0x00};
+    // RSA 2048 makes the CreatePrimary response (which carries the public key)
+    // larger than the ECC one, so the buffer is sized for it.
+    unsigned char  response[1024];
+    unsigned char* responseBuffer = response;
+    uint32_t       responseSize   = sizeof(response);
+    //
+    TpmPlatformExecute(sizeof(createPrimary), createPrimary, &responseSize, &responseBuffer);
+    if(!ResponseOk(responseBuffer, responseSize) || responseSize < 14)
+        return FALSE;
+
+    // TPM2_EvictControl(TPM_RH_OWNER, ekHandle, 0x81010001).
+    unsigned char evictControl[] = {
+        0x80, 0x02, 0x00, 0x00, 0x00, 0x23, 0x00, 0x00, 0x01, 0x20,
+        0x40, 0x00, 0x00, 0x01,
+        responseBuffer[10], responseBuffer[11], responseBuffer[12], responseBuffer[13],
+        0x00, 0x00, 0x00, 0x09, 0x40, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x81, 0x01, 0x00, 0x01};
+    unsigned char flushContext[] = {
+        0x80, 0x01, 0x00, 0x00, 0x00, 0x0E, 0x00, 0x00, 0x01, 0x65,
+        responseBuffer[10], responseBuffer[11], responseBuffer[12], responseBuffer[13]};
+
+    responseBuffer = response;
+    responseSize   = sizeof(response);
+    TpmPlatformExecute(sizeof(evictControl), evictControl, &responseSize, &responseBuffer);
+    if(!ResponseOk(responseBuffer, responseSize))
+        return FALSE;
+
+    responseBuffer = response;
+    responseSize   = sizeof(response);
+    TpmPlatformExecute(sizeof(flushContext), flushContext, &responseSize, &responseBuffer);
+    return ResponseOk(responseBuffer, responseSize);
+}
+
+#if PULZAR_RSA_EK_CERT_PRESENT
+// Defines NV index 0x01C00002 (TPM_NV_INDEX_RSA2048_EKCERT) and writes the
+// embedded DER EK certificate in <= 512-byte chunks.
+static int ProvisionRsaEkCert(void)
+{
+    uint32_t       certLen = (uint32_t)sizeof(PULZAR_RSA_EK_CERT);
+    unsigned char  defineSpace[] = {
+        // Header: TPM_ST_SESSIONS, size = 45 (0x2D), TPM_CC_NV_DefineSpace
+        0x80, 0x02, 0x00, 0x00, 0x00, 0x2D, 0x00, 0x00, 0x01, 0x2A,
+        // authHandle = TPM_RH_OWNER
+        0x40, 0x00, 0x00, 0x01,
+        // authArea: size = 9, TPM_RS_PW, empty nonce/attrs/hmac
+        0x00, 0x00, 0x00, 0x09, 0x40, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00,
+        // auth (empty)
+        0x00, 0x00,
+        // publicInfo: size = 14 (0x0E)
+        0x00, 0x0E,
+        // nvIndex = 0x01C00002 (RSA 2048 EK cert)
+        0x01, 0xC0, 0x00, 0x02,
+        // nameAlg = TPM_ALG_SHA256
+        0x00, 0x0B,
+        // attributes = OWNERWRITE | PPREAD | OWNERREAD | AUTHREAD
+        0x00, 0x07, 0x00, 0x02,
+        // authPolicy (empty)
+        0x00, 0x00,
+        // dataSize
+        (unsigned char)(certLen >> 8), (unsigned char)(certLen & 0xFFu)};
+    unsigned char  response[64];
+    unsigned char* responseBuffer = response;
+    uint32_t       responseSize   = sizeof(response);
+    //
+    TpmPlatformExecute(sizeof(defineSpace), defineSpace, &responseSize, &responseBuffer);
+    if(!ResponseOk(responseBuffer, responseSize))
+        return FALSE;
+
+    for(uint32_t offset = 0; offset < certLen;)
+    {
+        uint32_t      chunk = certLen - offset;
+        unsigned char writeCmd[35 + 512];
+        uint32_t      total;
+        //
+        if(chunk > 512u)
+            chunk = 512u;
+        total = 35u + chunk;
+        writeCmd[0]  = 0x80;
+        writeCmd[1]  = 0x02;
+        writeCmd[2]  = (unsigned char)(total >> 24);
+        writeCmd[3]  = (unsigned char)(total >> 16);
+        writeCmd[4]  = (unsigned char)(total >> 8);
+        writeCmd[5]  = (unsigned char)(total & 0xFFu);
+        writeCmd[6]  = 0x00;
+        writeCmd[7]  = 0x00;
+        writeCmd[8]  = 0x01;
+        writeCmd[9]  = 0x37;  // TPM_CC_NV_Write
+        writeCmd[10] = 0x40;
+        writeCmd[11] = 0x00;
+        writeCmd[12] = 0x00;
+        writeCmd[13] = 0x01;  // TPM_RH_OWNER
+        writeCmd[14] = 0x01;
+        writeCmd[15] = 0xC0;
+        writeCmd[16] = 0x00;
+        writeCmd[17] = 0x02;  // nvIndex
+        writeCmd[18] = 0x00;
+        writeCmd[19] = 0x00;
+        writeCmd[20] = 0x00;
+        writeCmd[21] = 0x09;  // authSize
+        writeCmd[22] = 0x40;
+        writeCmd[23] = 0x00;
+        writeCmd[24] = 0x00;
+        writeCmd[25] = 0x09;  // TPM_RS_PW
+        writeCmd[26] = 0x00;
+        writeCmd[27] = 0x00;
+        writeCmd[28] = 0x00;
+        writeCmd[29] = 0x00;
+        writeCmd[30] = 0x00;
+        writeCmd[31] = (unsigned char)(chunk >> 8);
+        writeCmd[32] = (unsigned char)(chunk & 0xFFu);
+        memcpy(writeCmd + 33, PULZAR_RSA_EK_CERT + offset, chunk);
+        writeCmd[33 + chunk] = (unsigned char)(offset >> 8);
+        writeCmd[34 + chunk] = (unsigned char)(offset & 0xFFu);
+
+        responseBuffer = response;
+        responseSize   = sizeof(response);
+        TpmPlatformExecute(total, writeCmd, &responseSize, &responseBuffer);
+        if(!ResponseOk(responseBuffer, responseSize))
+            return FALSE;
+        offset += chunk;
+    }
+    return TRUE;
+}
+#endif
+
 //*** TpmPlatformConfigure()
 // Chooses where the TPM's time and entropy come from, and its cancel flag.
 void TpmPlatformConfigure(const TpmPlatformSources* sources)
@@ -267,6 +429,16 @@ TpmPlatformStatus TpmPlatformPowerOn(void)
 #if PULZAR_EK_CERT_PRESENT
     if(!resuming && !ProvisionEccEkCert())
         return TPM_PLATFORM_NOT_STARTED;
+#endif
+    // The RSA EK and its certificate are provisioned best-effort: a failure
+    // here leaves the TPM running on the ECC EK above rather than refusing to
+    // start, so the OS still has a working TPM. Make these fatal once the RSA
+    // path is validated on a booted vTPM.
+    if(!resuming)
+        (void)ProvisionRsaEk();
+#if PULZAR_RSA_EK_CERT_PRESENT
+    if(!resuming)
+        (void)ProvisionRsaEkCert();
 #endif
     return TPM_PLATFORM_RUNNING;
 }
