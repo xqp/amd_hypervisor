@@ -17,3 +17,14 @@ feature-unification = true
 
 [resolver]
 feature-unification = "package"
+
+# `uacpi-sys` compiles uACPI's C for every target, with Clang/GCC-style flags
+# (`-ffreestanding` and friends) that MSVC's `cl` cannot honour — so a host
+# build on Windows must use `clang-cl`. Setting it here means a plain host
+# `cargo build`/`run`/`clippy`/`test` picks clang-cl automatically, instead of
+# each shell having to export `CC_x86_64_pc_windows_msvc`. Only LLVM's `bin`
+# still needs to be on PATH. The firmware (UEFI) build is unaffected: its
+# build script forces `clang` by hand, and this variable names only the host
+# MSVC target. A shell that already exports the variable overrides this.
+[env]
+CC_x86_64_pc_windows_msvc = "clang-cl"
