@@ -375,6 +375,29 @@ impl Tree {
         self.install(at, encode(Entry::Absent))
     }
 
+    /// Toggles the `NO_EXECUTE` bit on a present 4 KiB leaf entry at `gpa`.
+    ///
+    /// Used by execute-trap detours to temporarily allow single-stepping a
+    /// non-hooked instruction on an `NX=1` page and then re-arm `NX=1`.
+    ///
+    /// # Errors
+    ///
+    /// [`NptError::Unreachable`] if the window does not reach one of these
+    /// tables.
+    pub(crate) fn set_execute(&self, gpa: PhysAddr, executable: bool) -> Result<Written, NptError> {
+        let at = self.find(gpa)?;
+        if !matches!(at.level, Level::Page) || !entry::present(at.value) {
+            return Ok(Written::Same);
+        }
+        let nx = x86_64::structures::paging::PageTableFlags::NO_EXECUTE.bits();
+        let wanted = if executable {
+            at.value & !nx
+        } else {
+            at.value | nx
+        };
+        self.install(at, wanted)
+    }
+
     /// Describes the `level` region containing `base` with one entry again,
     /// where the map has stopped asking for anything finer, and answers with
     /// the table that region no longer needs.

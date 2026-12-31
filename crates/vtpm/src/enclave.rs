@@ -284,7 +284,8 @@ impl Enclave {
     ///
     /// As for [`Enclave::run_slice`].
     pub unsafe fn ask(&self, on: &Vcpu, request: u32, input: &[u8]) -> Result<(), VtpmError> {
-        let sequence = self.mailbox.request(request, input)?;
+        // SAFETY: `ask` is called exclusively while the enclave is stopped.
+        let sequence = unsafe { self.mailbox.request(request, input) }?;
         // SAFETY: the caller guarantees what a slice requires.
         match unsafe { self.answer(on, sequence) }? {
             TPM_RC_SUCCESS => Ok(()),

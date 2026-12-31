@@ -9,6 +9,7 @@ publish.workspace = true
 bitflags = { workspace = true }
 inject = { workspace = true }
 descriptors = { workspace = true }
+detour = { workspace = true }
 dimm = { workspace = true }
 apic = { workspace = true }
 # Which face the hardware drives a processor's controller in, and what the two

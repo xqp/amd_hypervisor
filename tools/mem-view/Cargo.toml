@@ -1,0 +1,25 @@
+[package]
+name = "mem-view"
+description = "Interactive process memory explorer and hex viewer backed by pulzar hypercalls and Windows process metrics"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mem-view"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { workspace = true }
+hypercall = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

@@ -460,6 +460,7 @@ impl Map {
                 region.what.tag.number(),
                 match region.what.trap {
                     Trap::Writes => "writes only",
+                    Trap::Execute => "instruction fetches only",
                     Trap::Everything => "every access",
                 },
             );
@@ -647,6 +648,13 @@ pub enum Trap {
     /// The choice for a device whose registers read back what they are, and
     /// where only what the guest writes has to be interfered with.
     Writes,
+    /// Reads and writes reach the memory directly and cost nothing; instruction
+    /// fetches fault (`NX = 1`).
+    ///
+    /// Used for execute-trap kernel-function detours where guest code bytes
+    /// remain completely unmodified so integrity checks read the original
+    /// bytes.
+    Execute,
     /// Every access faults.
     ///
     /// The choice for a device the guest must be shown something other than the

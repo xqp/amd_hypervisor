@@ -226,3 +226,43 @@ fn makes_keys_of_its_own_that_sign_and_agree() {
         }
     });
 }
+
+#[test]
+fn ecc_ek_is_deterministic_from_seed_and_persisted_at_standard_handle() {
+    const ECC_EK_HANDLE: u32 = 0x8101_0002;
+    const EXPECTED_ATTRS: u32 = 0x0003_00B2;
+    let mut first_point: Option<(Vec<u8>, Vec<u8>)> = None;
+
+    each_generation(|tpm| {
+        let raw = support::public_of(tpm, ECC_EK_HANDLE);
+        let mut body = Reader::new(&raw);
+        let mut area = Reader::new(body.sized());
+        assert_eq!(area.u16(), algorithm::ECC);
+        assert_eq!(area.u16(), algorithm::SHA256);
+        assert_eq!(area.u32(), EXPECTED_ATTRS);
+        assert_eq!(area.sized().len(), 32, "TCG EK PolicyA is 32 bytes");
+        // TPMS_ECC_PARMS with symmetric = AES-128-CFB (6 bytes) + scheme (2) + curveID
+        // (2) + kdf (2).
+        area.take(6);
+        assert_eq!(area.u16(), algorithm::NULL);
+        assert_eq!(area.u16(), curve::P256);
+        assert_eq!(area.u16(), algorithm::NULL);
+        let x = area.sized().to_vec();
+        let y = area.sized().to_vec();
+
+        assert_eq!(x.len(), 32, "ECC NIST P-256 X coordinate must be 32 bytes");
+        assert_eq!(y.len(), 32, "ECC NIST P-256 Y coordinate must be 32 bytes");
+        assert!(x.iter().any(|&b| b != 0), "ECC EK X must be non-zero");
+        assert!(y.iter().any(|&b| b != 0), "ECC EK Y must be non-zero");
+
+        if let Some((ref expected_x, ref expected_y)) = first_point {
+            assert_eq!(
+                (&x, &y),
+                (expected_x, expected_y),
+                "ECC EK must be identical across fresh manufactures"
+            );
+        } else {
+            first_point = Some((x, y));
+        }
+    });
+}

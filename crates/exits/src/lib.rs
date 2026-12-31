@@ -95,6 +95,7 @@ mod address_space;
 mod census;
 mod cpuid;
 mod deliver;
+mod detour;
 mod extension;
 mod firmware;
 mod guest_memory;
@@ -172,6 +173,8 @@ pub struct Exits {
     ntos: ntos::Cpu,
     /// Per-processor hardware-breakpoint kprobe shadow and return state.
     kprobe: ::kprobe::Cpu,
+    /// Per-processor NPT execute-trap detour single-step state.
+    detour: ::detour::Cpu,
     /// The monitor the guest's `MONITOR` armed, at whichever level ran it.
     monitor: Monitor,
     /// Whether the last entry left an interrupt from the legacy pin for a
@@ -290,6 +293,7 @@ impl Exits {
             nested,
             ntos: ntos::Cpu::new(processor::physical_address_bits()),
             kprobe: ::kprobe::Cpu::new(),
+            detour: ::detour::Cpu::new(),
             monitor: Monitor::new(),
             retrying: false,
             unawaited: false,
@@ -325,6 +329,7 @@ impl Exits {
             nested,
             ntos: ntos::Cpu::new(processor::physical_address_bits()),
             kprobe: ::kprobe::Cpu::new(),
+            detour: ::detour::Cpu::new(),
             monitor: Monitor::new(),
             retrying: false,
             unawaited: false,
@@ -606,24 +611,7 @@ impl Exits {
             | address_space::WRITE
             | task_priority::WRITE => self.instruction(vcpu, code),
             code if kprobe::dr_access(code).is_some() => self.instruction(vcpu, code),
-            ExitCode::NPF => {
-                // The bootstrap variable's trap is answered ahead of the
-                // ordinary fault path, because a page held out of the guest's
-                // memory is nothing a device region resolves; every other
-                // fault falls through.
-                let variable = self
-                    .firmware
-                    .as_mut()
-                    .and_then(|firmware| firmware.variable_fault(vcpu, self.partition));
-                variable.unwrap_or_else(|| {
-                    npf::exit(
-                        vcpu,
-                        self.partition,
-                        self.nested.as_ref(),
-                        &mut self.interrupts,
-                    )
-                })
-            }
+            ExitCode::NPF => self.nested_page_fault(vcpu),
             ExitCode::AVIC_INCOMPLETE_IPI => acceleration::incomplete_ipi(vcpu, &mut self.census),
             ExitCode::AVIC_NOACCEL => acceleration::unaccelerated_access(
                 vcpu,
@@ -670,10 +658,53 @@ impl Exits {
         Flow::Resume
     }
 
-    /// Consumes L0 hardware-breakpoint hits on `#DB` and delivers any
-    /// remaining guest debug exception (which the next entry discards where
-    /// only breakpoints fired while `GIF` is clear).
+    /// Answers an L1 nested page fault, giving bootstrap variable traps and
+    /// active NPT execute-trap detours priority ahead of ordinary fault
+    /// handling.
+    fn nested_page_fault(&mut self, vcpu: &mut Vcpu) -> Flow {
+        let variable = self
+            .firmware
+            .as_mut()
+            .and_then(|firmware| firmware.variable_fault(vcpu, self.partition));
+        variable
+            .or_else(|| detour::fetch_fault(vcpu, self.partition, &mut self.detour))
+            .unwrap_or_else(|| {
+                npf::exit(
+                    vcpu,
+                    self.partition,
+                    self.nested.as_ref(),
+                    &mut self.interrupts,
+                )
+            })
+    }
+
+    /// Consumes L0 detour single-steps and hardware-breakpoint hits on `#DB`
+    /// and delivers any remaining guest debug exception (which the next entry
+    /// discards where only breakpoints fired while `GIF` is clear).
     fn debug_exception(&mut self, vcpu: &mut Vcpu) -> Flow {
+        let gif_needs_debug = self.nested.as_ref().is_some_and(|nested| {
+            !vcpu
+                .primary_control()
+                .interrupt_control
+                .virtual_gif_enable()
+                && !nested.gif(vcpu)
+        });
+        let keep_debug = self.kprobe.is_armed() || gif_needs_debug;
+        if let Some(deliver_after_step) =
+            detour::debug_step(vcpu, self.partition, &mut self.detour, keep_debug)
+        {
+            let deliver_guest = if self.kprobe.is_armed() {
+                kprobe::debug_exit(vcpu, self.partition, None, &mut self.kprobe)
+                    || deliver_after_step
+            } else {
+                deliver_after_step
+            };
+            if deliver_guest {
+                self.interrupts
+                    .raise_exception(vcpu, Event::exception(Vector::DEBUG));
+            }
+            return Flow::Resume;
+        }
         let deliver_guest = if self.kprobe.is_armed() {
             kprobe::debug_exit(vcpu, self.partition, None, &mut self.kprobe)
         } else {
@@ -900,7 +931,12 @@ impl Exits {
         // Before the guest's guest is built an entry, which composes its
         // intercepts out of what is said here.
         address_space::arm(vcpu, self.nested.as_mut());
-        kprobe::arm(vcpu, self.nested.as_mut(), &mut self.kprobe);
+        kprobe::arm(
+            vcpu,
+            self.nested.as_mut(),
+            &mut self.kprobe,
+            self.detour.is_stepping(),
+        );
         if let Some(nested) = self.nested.as_mut()
             && let Some(slot) = nested.inner()
         {

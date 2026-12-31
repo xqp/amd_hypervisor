@@ -36,7 +36,8 @@ pub mod nvidia;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use hypercall::{
-    DumpHeader, KPROBE_SLOTS, KprobeDump, KprobeInstall, KprobeKind, KprobePresent, KprobeSlot,
+    DumpHeader, KPROBE_SLOTS, KprobeDump, KprobeInstall, KprobeKind, KprobePresent, KprobeRemove,
+    KprobeSlot,
 };
 use spin::RwLock;
 use spoof::Seed;
@@ -84,6 +85,20 @@ pub const fn dr7_slot_exec(slot: usize) -> u64 {
     0b11_u64 << (slot * 2)
 }
 
+/// Reads and validates a non-zero canonical 48-bit return address from `[rsp]`.
+fn read_return_address<M: GuestMemory>(rsp: u64, mem: &M) -> Option<u64> {
+    let mut ret_bytes = [0_u8; 8];
+    if !mem.read(rsp, &mut ret_bytes) {
+        return None;
+    }
+    let return_rip = u64::from_le_bytes(ret_bytes);
+    if return_rip != 0 && (return_rip >> 47 == 0 || return_rip >> 47 == 0x1_FFFF) {
+        Some(return_rip)
+    } else {
+        None
+    }
+}
+
 /// Guest linear-memory reads and writes used by entry/return handlers.
 ///
 /// Abstracted as a trait so every handler, unit test, and benchmark runs
@@ -101,6 +116,7 @@ pub trait GuestMemory {
 struct Entry {
     address: u64,
     kind: KprobeKind,
+    param: u64,
 }
 
 /// Per-slot lock-free counters updated directly on the `#DB` exit path.
@@ -181,6 +197,7 @@ pub fn install(spec: &KprobeInstall) -> Result<usize, InstallError> {
         table[index] = Some(Entry {
             address: spec.address,
             kind,
+            param: spec.param,
         });
         COUNTERS[index].reset();
         GENERATION.fetch_add(1, Ordering::Release);
@@ -193,7 +210,33 @@ pub fn install(spec: &KprobeInstall) -> Result<usize, InstallError> {
     table[index] = Some(Entry {
         address: spec.address,
         kind,
+        param: spec.param,
     });
+    COUNTERS[index].reset();
+    let count = table.iter().filter(|slot| slot.is_some()).count();
+    ACTIVE.store(u32::try_from(count).unwrap_or(0), Ordering::Release);
+    GENERATION.fetch_add(1, Ordering::Release);
+    Ok(index)
+}
+
+/// Removes the installed kernel-function hook matching `spec.address`.
+///
+/// Returns `Ok(slot_index)` when a slot was cleared.
+///
+/// # Errors
+///
+/// [`RemoveError::Invalid`] for a non-canonical or zero address;
+/// [`RemoveError::NotFound`] when no slot holds `spec.address`.
+pub fn remove(spec: &KprobeRemove) -> Result<usize, RemoveError> {
+    if !spec.valid() {
+        return Err(RemoveError::Invalid);
+    }
+    let mut table = SLOTS.write();
+    let index = table
+        .iter()
+        .position(|slot| slot.is_some_and(|e| e.address == spec.address))
+        .ok_or(RemoveError::NotFound)?;
+    table[index] = None;
     COUNTERS[index].reset();
     let count = table.iter().filter(|slot| slot.is_some()).count();
     ACTIVE.store(u32::try_from(count).unwrap_or(0), Ordering::Release);
@@ -234,6 +277,7 @@ pub fn dump(cpu_index: u32, apic_id: u32, cpl: u32, processors: u32) -> KprobeDu
             out.active += 1;
             out.slots[index] = KprobeSlot {
                 address: entry.address,
+                param: entry.param,
                 kind: entry.kind as u32,
                 reserved: 0,
                 hits: COUNTERS[index].hits.load(Ordering::Relaxed),
@@ -252,6 +296,15 @@ pub enum InstallError {
     Invalid,
     /// All [`KPROBE_SLOTS`] entry slots are already occupied.
     Full,
+}
+
+/// Why [`remove`] refused a hook removal request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoveError {
+    /// Address failed canonical validation.
+    Invalid,
+    /// No active slot holds the requested address.
+    NotFound,
 }
 
 /// Hardware debug-register programming derived for the active vCPU entry.
@@ -343,6 +396,29 @@ pub struct DebugFrame {
     pub cpl: u8,
 }
 
+/// Guest register mutation requested by a kprobe entry action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegisterMutation {
+    /// Resume the intercepted instruction with `RFLAGS.RF = 1`.
+    Resume,
+    /// Skip the intercepted function: set `RAX`, `RIP` (popped from `[RSP]`),
+    /// and `RSP` (`rsp + 8`). Does not set `RFLAGS.RF`.
+    Return {
+        /// Return value written into `RAX`.
+        rax: u64,
+        /// Return address popped from `[RSP]`.
+        rip: u64,
+        /// New stack pointer after popping the return address (`rsp + 8`).
+        rsp: u64,
+    },
+    /// Redirect execution to a guest handler by setting `RIP = rip`.
+    /// Does not set `RFLAGS.RF`.
+    Redirect {
+        /// Canonical target virtual address written into `RIP`.
+        rip: u64,
+    },
+}
+
 /// What the exit handler must do after [`Cpu::debug_exception`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DebugOutcome {
@@ -352,12 +428,15 @@ pub enum DebugOutcome {
         /// Updated `DR6` to store into the VMCB save area.
         new_dr6: u64,
     },
-    /// At least one L0 breakpoint fired. The caller must store `new_dr6`, set
-    /// `RFLAGS.RF`, re-sync hardware debug registers when `resync_hardware` is
-    /// set, and also deliver/reflect `#DB` when `deliver_guest_db` is set.
+    /// At least one L0 breakpoint fired. The caller must store `new_dr6`,
+    /// apply `mutation`, re-sync hardware debug registers when
+    /// `resync_hardware` is set, and also deliver/reflect `#DB` when
+    /// `deliver_guest_db` is set.
     Handled {
         /// Updated `DR6` with L0 breakpoint bits cleared.
         new_dr6: u64,
+        /// Register update to apply before resuming the guest.
+        mutation: RegisterMutation,
         /// Whether a guest-owned `#DB` condition also fired on this
         /// instruction.
         deliver_guest_db: bool,
@@ -448,7 +527,22 @@ impl Cpu {
     /// benchmarks without mutating the process-wide global registry.
     #[cfg(test)]
     pub(crate) fn set_test_slot(&mut self, index: usize, address: u64, kind: KprobeKind) {
-        self.cached_slots[index] = Some(Entry { address, kind });
+        self.set_test_slot_with_param(index, address, kind, 0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_slot_with_param(
+        &mut self,
+        index: usize,
+        address: u64,
+        kind: KprobeKind,
+        param: u64,
+    ) {
+        self.cached_slots[index] = Some(Entry {
+            address,
+            kind,
+            param,
+        });
         self.armed_mask |= 1_u8 << index;
         self.armed_dr[index] = address;
     }
@@ -585,6 +679,7 @@ impl Cpu {
         }
 
         let mut resync_hardware = false;
+        let mut mutation = RegisterMutation::Resume;
 
         // 1. Handle dynamic DR3 return breakpoint first.
         if (l0_hits & dr6_slot_bit(RETURN_SLOT)) != 0
@@ -625,30 +720,11 @@ impl Cpu {
                 continue;
             }
             counter.hits.fetch_add(1, Ordering::Relaxed);
-            match entry.kind {
-                KprobeKind::CountOnly => {}
-                KprobeKind::NvidiaDxgkEscapeUuid => {
-                    if let Some(target) = nvidia::inspect_entry(frame.rcx, mem) {
-                        let mut ret_bytes = [0_u8; 8];
-                        if mem.read(frame.rsp, &mut ret_bytes) {
-                            let return_rip = u64::from_le_bytes(ret_bytes);
-                            if return_rip != 0
-                                && (return_rip >> 47 == 0 || return_rip >> 47 == 0x1_FFFF)
-                            {
-                                self.pending_return = Some(PendingReturn {
-                                    slot,
-                                    cr3: frame.cr3,
-                                    rsp_after_ret: frame.rsp.wrapping_add(8),
-                                    return_rip,
-                                    target,
-                                });
-                                resync_hardware = true;
-                            }
-                        } else {
-                            counter.errors.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
+            let (slot_resync, slot_mutation) =
+                self.dispatch_entry_slot(slot, entry, counter, frame, mem);
+            resync_hardware |= slot_resync;
+            if slot_mutation != RegisterMutation::Resume {
+                mutation = slot_mutation;
             }
         }
 
@@ -658,8 +734,58 @@ impl Cpu {
         }
         DebugOutcome::Handled {
             new_dr6: cleaned_dr6,
+            mutation,
             deliver_guest_db: guest_bits != 0,
             resync_hardware,
+        }
+    }
+
+    fn dispatch_entry_slot<M: GuestMemory>(
+        &mut self,
+        slot: usize,
+        entry: Entry,
+        counter: &SlotCounters,
+        frame: &DebugFrame,
+        mem: &M,
+    ) -> (bool, RegisterMutation) {
+        match entry.kind {
+            KprobeKind::CountOnly => (false, RegisterMutation::Resume),
+            KprobeKind::NvidiaDxgkEscapeUuid => {
+                if let Some(target) = nvidia::inspect_entry(frame.rcx, mem) {
+                    if let Some(return_rip) = read_return_address(frame.rsp, mem) {
+                        self.pending_return = Some(PendingReturn {
+                            slot,
+                            cr3: frame.cr3,
+                            rsp_after_ret: frame.rsp.wrapping_add(8),
+                            return_rip,
+                            target,
+                        });
+                        return (true, RegisterMutation::Resume);
+                    }
+                    counter.errors.fetch_add(1, Ordering::Relaxed);
+                }
+                (false, RegisterMutation::Resume)
+            }
+            KprobeKind::Override => {
+                if let Some(return_rip) = read_return_address(frame.rsp, mem) {
+                    counter.rewrites.fetch_add(1, Ordering::Relaxed);
+                    (
+                        false,
+                        RegisterMutation::Return {
+                            rax: entry.param,
+                            rip: return_rip,
+                            rsp: frame.rsp.wrapping_add(8),
+                        },
+                    )
+                } else {
+                    counter.errors.fetch_add(1, Ordering::Relaxed);
+                    (false, RegisterMutation::Resume)
+                }
+            }
+            KprobeKind::Redirect => {
+                counter.rewrites.fetch_add(1, Ordering::Relaxed);
+                (false, RegisterMutation::Redirect { rip: entry.param })
+            }
         }
     }
 
@@ -952,6 +1078,7 @@ mod tests {
                 entry_outcome,
                 super::DebugOutcome::Handled {
                     new_dr6: DR6_RESET,
+                    mutation: super::RegisterMutation::Resume,
                     deliver_guest_db: false,
                     resync_hardware: true,
                 }
@@ -979,6 +1106,7 @@ mod tests {
                 ret_outcome,
                 super::DebugOutcome::Handled {
                     new_dr6: DR6_RESET,
+                    mutation: super::RegisterMutation::Resume,
                     deliver_guest_db: false,
                     resync_hardware: true,
                 }
@@ -1022,7 +1150,80 @@ mod tests {
             outcome,
             super::DebugOutcome::Handled {
                 new_dr6: DR6_RESET | (1 << 14),
+                mutation: super::RegisterMutation::Resume,
                 deliver_guest_db: true,
+                resync_hardware: false,
+            }
+        );
+    }
+
+    #[test]
+    fn override_returns_fake_status_and_pops_return_address() {
+        let mut cpu = Cpu::new();
+        let entry_va = 0xffff_f800_0000_4000_u64;
+        let ret_va = 0xffff_f800_0000_4123_u64;
+        let rsp = 0xffff_8000_0000_2000_u64;
+        let fake_status = 0xC000_0022_u64; // STATUS_ACCESS_DENIED
+        cpu.set_test_slot_with_param(0, entry_va, KprobeKind::Override, fake_status);
+
+        let mut mem = MockMemory::default();
+        mem.put(rsp, &ret_va.to_le_bytes());
+
+        let outcome = cpu.debug_exception(
+            &DebugFrame {
+                rip: entry_va,
+                rsp,
+                cr3: 0x1000,
+                rcx: 0,
+                rax: 0,
+                dr6: DR6_RESET | dr6_slot_bit(0),
+                cpl: 0,
+            },
+            &mut mem,
+            &SEED,
+        );
+        assert_eq!(
+            outcome,
+            super::DebugOutcome::Handled {
+                new_dr6: DR6_RESET,
+                mutation: super::RegisterMutation::Return {
+                    rax: fake_status,
+                    rip: ret_va,
+                    rsp: rsp + 8,
+                },
+                deliver_guest_db: false,
+                resync_hardware: false,
+            }
+        );
+    }
+
+    #[test]
+    fn redirect_sets_rip_to_guest_handler() {
+        let mut cpu = Cpu::new();
+        let entry_va = 0xffff_f800_0000_5000_u64;
+        let handler_va = 0xffff_f800_0000_9000_u64;
+        cpu.set_test_slot_with_param(0, entry_va, KprobeKind::Redirect, handler_va);
+
+        let mut mem = MockMemory::default();
+        let outcome = cpu.debug_exception(
+            &DebugFrame {
+                rip: entry_va,
+                rsp: 0xffff_8000_0000_2000,
+                cr3: 0x1000,
+                rcx: 0,
+                rax: 0,
+                dr6: DR6_RESET | dr6_slot_bit(0),
+                cpl: 0,
+            },
+            &mut mem,
+            &SEED,
+        );
+        assert_eq!(
+            outcome,
+            super::DebugOutcome::Handled {
+                new_dr6: DR6_RESET,
+                mutation: super::RegisterMutation::Redirect { rip: handler_va },
+                deliver_guest_db: false,
                 resync_hardware: false,
             }
         );

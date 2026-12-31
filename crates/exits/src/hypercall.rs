@@ -56,15 +56,16 @@ use apic::{LocalApic, Source};
 use descriptors::Vector;
 use hypercall::{
     ABSENT, Answer, ApicDump, Arguments, Avic, AvicFlags, BANK_SLOTS, ClockSource, Command,
-    DebtKind, Decoded, Dump, DumpHeader, Emulated, EmulatedFlags, Exits, GuestFlags, Header,
-    Hypercalls, InjectBlock, InjectEvent, InjectResult, KprobeDump, KprobeInstall, LOGICAL_ENTRIES,
-    LVT_ENTRIES, LogDump, LogPresent, LogRequest, MACHINE_CODES, MAX_EVENTS, MAX_PROCESSES,
-    MachineDump, MachinePresent, Memory, Mode, NESTED_CODES, NestedBlock, NestedCounts, NestedDump,
-    NestedExits, NestedFormat, NestedGuest, NestedPresent, NestedSlot, NtosDump, NtosLayout,
-    NtosLevel, NtosPresent, NtosProcess, NtosTracking, PAGE_BYTES, PHYSICAL_ENTRIES, Present, Real,
-    RealFlags, Request, SOURCES, SPARSE_CODES, STATUSES, SlotFlags, SourceState, SparseCount,
-    Startup, Status, Time, TimeFlags, TimerMode, UNKNOWN, VtpmDump, VtpmNv, VtpmNvPresent,
-    VtpmPresent, Wire, XhciDump, XhciList,
+    DebtKind, Decoded, DetourDump, DetourInstall, DetourRemove, Dump, DumpHeader, Emulated,
+    EmulatedFlags, Exits, GuestFlags, Header, Hypercalls, InjectBlock, InjectEvent, InjectResult,
+    KprobeDump, KprobeInstall, KprobeRemove, LOGICAL_ENTRIES, LVT_ENTRIES, LogDump, LogPresent,
+    LogRequest, MACHINE_CODES, MAX_EVENTS, MAX_PROCESSES, MachineDump, MachinePresent, Memory,
+    Mode, NESTED_CODES, NestedBlock, NestedCounts, NestedDump, NestedExits, NestedFormat,
+    NestedGuest, NestedPresent, NestedSlot, NtosDump, NtosLayout, NtosLevel, NtosPresent,
+    NtosProcess, NtosTracking, PAGE_BYTES, PHYSICAL_ENTRIES, Present, Real, RealFlags, Request,
+    SOURCES, SPARSE_CODES, STATUSES, SlotFlags, SourceState, SparseCount, Startup, Status, Time,
+    TimeFlags, TimerMode, UNKNOWN, VtpmDump, VtpmNv, VtpmNvPresent, VtpmPresent, Wire, XhciDump,
+    XhciList,
 };
 use log::trace;
 use memory::{Linear, NestedTables, Viewed, Written};
@@ -197,8 +198,13 @@ fn serve(
         Command::NTOS_UNTRACK => ntos_untrack(vcpu, partition, tables, request),
         Command::NTOS_DUMP => ntos_dump(vcpu, partition, tables, request),
         Command::KPROBE_INSTALL => kprobe_install(vcpu, partition, tables, request),
+        Command::KPROBE_REMOVE => kprobe_remove(vcpu, partition, tables, request),
         Command::KPROBE_CLEAR => kprobe_clear(vcpu, partition, tables, request),
         Command::KPROBE_DUMP => kprobe_dump(vcpu, partition, tables, request),
+        Command::DETOUR_INSTALL => detour_install(vcpu, partition, tables, request),
+        Command::DETOUR_REMOVE => detour_remove(vcpu, partition, tables, request),
+        Command::DETOUR_CLEAR => detour_clear(vcpu, partition, tables, request),
+        Command::DETOUR_DUMP => detour_dump(vcpu, partition, tables, request),
         Command::LOG_DUMP => log_dump(vcpu, partition, tables, request),
         Command::STOP => stop(vcpu, partition, sources.nested),
         #[cfg(not(feature = "no-crash"))]
@@ -1161,6 +1167,35 @@ fn kprobe_install(
     )
 }
 
+/// Removes one hardware-breakpoint kernel-function intercept by address.
+fn kprobe_remove(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    request: Request,
+) -> Status {
+    let Some(input) = request.input else {
+        return Status::BadArgument;
+    };
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<KprobeDump>(),
+        |buffer| {
+            let mut bytes = [0; size_of::<KprobeRemove>()];
+            buffer.fetch(input.address, &mut bytes)?;
+            let spec = KprobeRemove::from_wire(&bytes);
+            ::kprobe::remove(&spec).map_err(|error| match error {
+                ::kprobe::RemoveError::Invalid => Status::BadArgument,
+                ::kprobe::RemoveError::NotFound => Status::NotReady,
+            })?;
+            write_kprobe_dump(vcpu, buffer)
+        },
+    )
+}
+
 /// Clears all installed hardware-breakpoint kernel-function intercepts.
 fn kprobe_clear(
     vcpu: &Vcpu,
@@ -1201,6 +1236,145 @@ fn kprobe_dump(
 fn write_kprobe_dump(vcpu: &Vcpu, buffer: &Buffer<'_>) -> Result<(), Status> {
     let mut dump = ::kprobe::dump(0, 0, 0, 0);
     dump.header = dump_header::<KprobeDump>(vcpu, dump.header.present);
+    buffer.dump(&dump)
+}
+
+/// Installs or updates an NPT execute-trap kernel-function detour.
+fn detour_install(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    request: Request,
+) -> Status {
+    if tables.is_some() {
+        return Status::Denied;
+    }
+    let Some(input) = request.input else {
+        return Status::BadArgument;
+    };
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<DetourDump>(),
+        |buffer| {
+            let mut bytes = [0; size_of::<DetourInstall>()];
+            buffer.fetch(input.address, &mut bytes)?;
+            let spec = DetourInstall::from_wire(&bytes);
+            if !spec.valid() {
+                return Err(Status::BadArgument);
+            }
+            let addressing = Addressing::from_vcpu(vcpu);
+            let gpa = partition
+                .with_running_memory(tables, addressing, |guest| guest.locate(spec.address))
+                .map(|(physical, _)| physical.align_down(chunk::FRAME_SIZE))
+                .map_err(|_| Status::Unreachable)?;
+            let plan = ::detour::install(&spec, gpa).map_err(|error| match error {
+                ::detour::InstallError::Invalid => Status::BadArgument,
+                ::detour::InstallError::Full => Status::NotReady,
+            })?;
+            if let Some(page) = plan.protect_page {
+                let Ok(Ok((_, change))) =
+                    paging::with(|space| partition.protect_execute(space, page))
+                else {
+                    ::detour::rollback_install(spec.address);
+                    return Err(Status::NotReady);
+                };
+                if partition.barrier(change).is_err() {
+                    return Err(Status::NotReady);
+                }
+            }
+            if let Some(old_page) = plan.release_page
+                && let Ok(change) = partition.release_execute(old_page)
+            {
+                let _ = partition.barrier(change);
+            }
+            write_detour_dump(vcpu, buffer)
+        },
+    )
+}
+
+/// Removes one NPT execute-trap kernel-function detour by address.
+fn detour_remove(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    request: Request,
+) -> Status {
+    let Some(input) = request.input else {
+        return Status::BadArgument;
+    };
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<DetourDump>(),
+        |buffer| {
+            let mut bytes = [0; size_of::<DetourRemove>()];
+            buffer.fetch(input.address, &mut bytes)?;
+            let spec = DetourRemove::from_wire(&bytes);
+            let plan = ::detour::remove(&spec).map_err(|error| match error {
+                ::detour::RemoveError::Invalid => Status::BadArgument,
+                ::detour::RemoveError::NotFound => Status::NotReady,
+            })?;
+            if let Some(page) = plan.release_page {
+                let change = partition
+                    .release_execute(page)
+                    .map_err(|_| Status::NotReady)?;
+                partition.barrier(change).map_err(|_| Status::NotReady)?;
+            }
+            write_detour_dump(vcpu, buffer)
+        },
+    )
+}
+
+/// Clears all installed NPT execute-trap kernel-function detours.
+fn detour_clear(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    request: Request,
+) -> Status {
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<DetourDump>(),
+        |buffer| {
+            let plan = ::detour::clear();
+            for page in plan.pages() {
+                if let Ok(change) = partition.release_execute(page) {
+                    let _ = partition.barrier(change);
+                }
+            }
+            write_detour_dump(vcpu, buffer)
+        },
+    )
+}
+
+/// Snapshots all NPT execute-trap kernel-function detours and counters.
+fn detour_dump(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    request: Request,
+) -> Status {
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<DetourDump>(),
+        |buffer| write_detour_dump(vcpu, buffer),
+    )
+}
+
+fn write_detour_dump(vcpu: &Vcpu, buffer: &Buffer<'_>) -> Result<(), Status> {
+    let mut dump = ::detour::dump(0, 0, 0, 0);
+    dump.header = dump_header::<DetourDump>(vcpu, dump.header.present);
     buffer.dump(&dump)
 }
 

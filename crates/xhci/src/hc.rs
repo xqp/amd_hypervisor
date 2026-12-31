@@ -495,13 +495,20 @@ impl Hc {
         let offset = self.geometry.operational
             + PORT_REGISTER_SETS
             + u64::from(port - 1) * size_of::<PortRegisterSet>() as u64;
-        Ok(self.at::<PortRegisterSet>(offset).portsc().read())
+        // SAFETY: `port` is within `1..=max_ports` and `Geometry::new` verified
+        // the port register set array fits inside the BAR at `PortRegisterSet`
+        // alignment.
+        Ok(unsafe { self.at::<PortRegisterSet>(offset) }
+            .portsc()
+            .read())
     }
 
     /// MFINDEX.
     #[must_use]
     pub fn mfindex(&self) -> MicroframeIndex {
-        self.at::<RuntimeRegisters>(self.geometry.runtime)
+        // SAFETY: `Geometry::new` verified `self.geometry.runtime` lies within
+        // the BAR for `RuntimeRegisters` at its required alignment.
+        unsafe { self.at::<RuntimeRegisters>(self.geometry.runtime) }
             .mfindex()
             .read()
     }
@@ -657,13 +664,17 @@ impl Hc {
             return Err(HcError::NoSuchDoorbell(index));
         }
         let offset = self.geometry.doorbells + u64::from(index) * size_of::<Doorbell>() as u64;
-        self.at::<Doorbell>(offset).write(doorbell);
+        // SAFETY: `index <= max_slots` and `Geometry::new` verified the
+        // doorbell array fits inside the BAR at `Doorbell` alignment.
+        unsafe { self.at::<Doorbell>(offset) }.write(doorbell);
         Ok(())
     }
 
     /// The operational registers.
     fn operational(&self) -> VolatilePtr<'_, OperationalRegisters> {
-        self.at(self.geometry.operational)
+        // SAFETY: `Geometry::new` verified `self.geometry.operational` lies
+        // within the BAR for `OperationalRegisters` at its required alignment.
+        unsafe { self.at(self.geometry.operational) }
     }
 
     /// The register set of interrupter `index`.
@@ -677,20 +688,28 @@ impl Hc {
         let offset = self.geometry.runtime
             + size_of::<RuntimeRegisters>() as u64
             + u64::from(index.get()) * size_of::<InterrupterRegisterSet>() as u64;
-        Ok(self.at(offset))
+        // SAFETY: `index < max_interrupters` and `Geometry::new` verified the
+        // interrupter register sets fit inside the BAR at `InterrupterRegisterSet`
+        // alignment.
+        Ok(unsafe { self.at(offset) })
     }
 
     /// The registers `offset` bytes into the BAR.
     ///
-    /// Every offset passed here is one [`Geometry::new`] proved to lie, with
-    /// the whole of a `T`, inside the mapping, at the alignment of a `T`: the
-    /// start of a register block, or of the set of a port, an interrupter or
-    /// a doorbell whose index was checked against the controller's counts.
-    fn at<T>(&self, offset: u64) -> VolatilePtr<'_, T> {
+    /// # Safety
+    ///
+    /// `offset` must satisfy `offset + size_of::<T>() <= self.window.bytes` and
+    /// `self.window.base.byte_add(offset)` must be properly aligned for `T`.
+    unsafe fn at<T>(&self, offset: u64) -> VolatilePtr<'_, T> {
+        debug_assert!(
+            offset
+                .checked_add(size_of::<T>() as u64)
+                .is_some_and(|end| end <= self.window.bytes)
+        );
         let offset = usize::try_from(offset).unwrap_or(usize::MAX);
-        // SAFETY: by the contract above, the `T` at `offset` lies inside the
-        // window, which reaches memory, and so is not null, for as long as
-        // `self` lives, and is aligned for a `T`.
+        // SAFETY: the caller guarantees `offset + size_of::<T>() <=
+        // self.window.bytes` (so `offset` fits in `usize` and lies inside the
+        // live BAR mapping) and proper alignment for `T`.
         unsafe {
             VolatilePtr::new(NonNull::new_unchecked(self.window.base.byte_add(offset)).cast::<T>())
         }

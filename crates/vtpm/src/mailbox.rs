@@ -70,12 +70,20 @@ impl Mailbox {
     ///
     /// [`VtpmError::TooLarge`] if `input` does not fit the mailbox, which
     /// leaves the mailbox as it was.
-    pub(crate) fn request(&self, request: u32, input: &[u8]) -> Result<u32, VtpmError> {
-        let size = self.fill(|room| {
-            let into = room.get_mut(..input.len())?;
-            into.copy_from_slice(input);
-            Some(input.len())
-        });
+    /// # Safety
+    ///
+    /// The caller must guarantee exclusive access to the mailbox input region
+    /// (no concurrent host caller and the enclave guest is not running).
+    pub(crate) unsafe fn request(&self, request: u32, input: &[u8]) -> Result<u32, VtpmError> {
+        // SAFETY: the caller guarantees exclusive access to the mailbox input
+        // region while the enclave is stopped.
+        let size = unsafe {
+            self.fill(|room| {
+                let into = room.get_mut(..input.len())?;
+                into.copy_from_slice(input);
+                Some(input.len())
+            })
+        };
         let size = size.ok_or(VtpmError::TooLarge { bytes: input.len() })?;
         self.field::<AtomicU32, { mailbox::REQUEST }>()
             .store(request, Ordering::Relaxed);
@@ -89,8 +97,18 @@ impl Mailbox {
     /// window at `target`. Answers the request's sequence.
     ///
     /// Made only while the guest is not running, as every request is.
-    pub(crate) fn execute(&self, command: impl FnOnce(&mut [u8]) -> usize, target: Target) -> u32 {
-        let size = self.fill(|room| Some(command(room).min(room.len())));
+    /// # Safety
+    ///
+    /// The caller must guarantee exclusive access to the mailbox input region
+    /// (no concurrent host caller and the enclave guest is not running).
+    pub(crate) unsafe fn execute(
+        &self,
+        command: impl FnOnce(&mut [u8]) -> usize,
+        target: Target,
+    ) -> u32 {
+        // SAFETY: the caller guarantees exclusive access to the mailbox input
+        // region while the enclave is stopped.
+        let size = unsafe { self.fill(|room| Some(command(room).min(room.len()))) };
         self.field::<AtomicU32, { mailbox::REQUEST }>()
             .store(request::EXECUTE, Ordering::Relaxed);
         self.field::<AtomicU32, { mailbox::INPUT_SIZE }>()
@@ -150,11 +168,14 @@ impl Mailbox {
     /// Writes a request's input with `write`, which is handed the whole room
     /// for it and answers how much of it the input is, or `None` if it does
     /// not fit. Answers that, as the mailbox holds it.
-    fn fill(&self, write: impl FnOnce(&mut [u8]) -> Option<usize>) -> Option<u32> {
+    /// # Safety
+    ///
+    /// The caller must guarantee exclusive access to the mailbox input region
+    /// (no concurrent host caller and the enclave guest is not running).
+    unsafe fn fill(&self, write: impl FnOnce(&mut [u8]) -> Option<usize>) -> Option<u32> {
         // SAFETY: `at` checked that the window reaches the whole mailbox, which
-        // the input lies inside with room for its capacity, and requests are
-        // written only while the guest is not running, so nothing else reads
-        // or writes these bytes while this borrow lives.
+        // the input lies inside with room for its capacity, and the caller
+        // guarantees exclusive access while the guest is not running.
         let room = unsafe {
             slice::from_raw_parts_mut(
                 self.base.as_mut_ptr::<u8>().add(mailbox::INPUT),

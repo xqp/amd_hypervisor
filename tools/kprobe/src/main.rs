@@ -18,7 +18,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use hypercall::{Answer, Dump, KprobeDump, KprobeInstall, KprobeKind, Status};
+use hypercall::{Answer, Dump, KprobeDump, KprobeInstall, KprobeKind, KprobeRemove, Status};
 
 /// Command-line interface for managing pulzar kernel-function intercepts.
 #[derive(Debug, Parser)]
@@ -32,6 +32,8 @@ struct Cli {
 enum Command {
     /// Installs or updates a hardware-breakpoint kernel-function intercept.
     Install(Install),
+    /// Removes one installed hardware-breakpoint intercept by address.
+    Remove(Remove),
     /// Clears all installed hardware-breakpoint intercepts and disarms `#DB`.
     Clear,
     /// Prints every installed slot and its hit/rewrite/error counters.
@@ -47,6 +49,17 @@ struct Install {
     /// Action performed when the breakpoint fires.
     #[arg(long, value_enum, default_value_t = Kind::NvidiaUuid)]
     kind: Kind,
+    /// Action parameter: fake return value for `override`, or canonical target
+    /// handler VA for `redirect` (hex, with or without `0x`).
+    #[arg(long, value_parser = parse_address, default_value_t = 0)]
+    param: u64,
+}
+
+#[derive(Debug, Args)]
+struct Remove {
+    /// Kernel virtual address of the installed intercept to remove.
+    #[arg(long, value_parser = parse_address)]
+    address: u64,
 }
 
 /// Supported kprobe handler kinds selectable from the command line.
@@ -57,6 +70,10 @@ enum Kind {
     NvidiaUuid,
     /// Counts entry hits without touching guest memory or arming a return trap.
     Count,
+    /// Skips the function and returns `--param` in `RAX`.
+    Override,
+    /// Redirects execution to the guest kernel handler at `--param`.
+    Redirect,
 }
 
 impl From<Kind> for KprobeKind {
@@ -64,6 +81,8 @@ impl From<Kind> for KprobeKind {
         match kind {
             Kind::NvidiaUuid => Self::NvidiaDxgkEscapeUuid,
             Kind::Count => Self::CountOnly,
+            Kind::Override => Self::Override,
+            Kind::Redirect => Self::Redirect,
         }
     }
 }
@@ -71,6 +90,7 @@ impl From<Kind> for KprobeKind {
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Install(args) => install(&args),
+        Command::Remove(args) => remove(&args),
         Command::Clear => clear(),
         Command::Dump => dump(),
     };
@@ -88,6 +108,23 @@ fn install(args: &Install) -> Result<()> {
         address: args.address,
         kind: KprobeKind::from(args.kind).bits(),
         flags: 0,
+        param: args.param,
+    };
+    if !spec.valid() {
+        bail!(
+            "invalid install arguments (address={:#018x}, param={:#018x})",
+            args.address,
+            args.param
+        );
+    }
+    let mut reply = KprobeDump::zeroed();
+    served("install", hypercall::kprobe_install(&spec, &mut reply))?;
+    print_dump(&reply)
+}
+
+fn remove(args: &Remove) -> Result<()> {
+    let spec = KprobeRemove {
+        address: args.address,
     };
     if !spec.valid() {
         bail!(
@@ -96,7 +133,7 @@ fn install(args: &Install) -> Result<()> {
         );
     }
     let mut reply = KprobeDump::zeroed();
-    served("install", hypercall::kprobe_install(&spec, &mut reply))?;
+    served("remove", hypercall::kprobe_remove(&spec, &mut reply))?;
     print_dump(&reply)
 }
 
@@ -124,19 +161,21 @@ fn print_dump(reply: &KprobeDump) -> Result<()> {
         reply.header.cpl
     );
     println!(
-        "{:>4}  {:>18}  {:<12}  {:>10}  {:>10}  {:>10}",
-        "slot", "address", "kind", "hits", "rewrites", "errors"
+        "{:>4}  {:>18}  {:<12}  {:>18}  {:>10}  {:>10}  {:>10}",
+        "slot", "address", "kind", "param", "hits", "rewrites", "errors"
     );
     for (index, slot) in reply.slots.iter().enumerate() {
         let kind_name = match KprobeKind::from_bits(slot.kind) {
             Some(KprobeKind::CountOnly) => "count",
             Some(KprobeKind::NvidiaDxgkEscapeUuid) => "nvidia-uuid",
+            Some(KprobeKind::Override) => "override",
+            Some(KprobeKind::Redirect) => "redirect",
             None if slot.address == 0 => "-",
             None => "unknown",
         };
         println!(
-            "{index:>4}  {:#018x}  {kind_name:<12}  {:>10}  {:>10}  {:>10}",
-            slot.address, slot.hits, slot.rewrites, slot.errors
+            "{index:>4}  {:#018x}  {kind_name:<12}  {:#018x}  {:>10}  {:>10}  {:>10}",
+            slot.address, slot.param, slot.hits, slot.rewrites, slot.errors
         );
     }
     Ok(())

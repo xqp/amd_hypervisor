@@ -51,6 +51,7 @@
 #![no_std]
 
 mod apic;
+mod detour;
 mod dump;
 mod issue;
 mod kprobe;
@@ -75,13 +76,21 @@ pub use crate::{
         LOGICAL_ENTRIES, LVT_ENTRIES, Mismatch, Mode, PAGE_BYTES, PHYSICAL_ENTRIES, Present, Real,
         RealFlags, SOURCES, SourceState, Startup, TimerMode,
     },
+    detour::{
+        DETOUR_SLOTS, DetourDump, DetourInstall, DetourKind, DetourPresent, DetourRemove,
+        DetourSlot,
+    },
     dump::{Dump, DumpHeader, UNKNOWN},
     issue::{
-        Answer, apic_dump, issue, kprobe_clear, kprobe_dump, kprobe_install, log_dump,
-        machine_dump, nested_dump, ntos_dump, ntos_initialize, ntos_track, ntos_untrack, stop,
-        vtpm_dump, vtpm_nv_read, xhci_dump, xhci_enumerate, xhci_inject,
+        Answer, apic_dump, detour_clear, detour_dump, detour_install, detour_remove, issue,
+        kprobe_clear, kprobe_dump, kprobe_install, kprobe_remove, log_dump, machine_dump,
+        nested_dump, ntos_dump, ntos_initialize, ntos_track, ntos_untrack, stop, vtpm_dump,
+        vtpm_nv_read, xhci_dump, xhci_enumerate, xhci_inject,
     },
-    kprobe::{KPROBE_SLOTS, KprobeDump, KprobeInstall, KprobeKind, KprobePresent, KprobeSlot},
+    kprobe::{
+        KPROBE_SLOTS, KprobeDump, KprobeInstall, KprobeKind, KprobePresent, KprobeRemove,
+        KprobeSlot,
+    },
     log_dump::{LOG_DUMP_BYTES, LogDump, LogPresent, LogRequest},
     machine::{
         ClockSource, Exits, Hypercalls, MACHINE_CODES, MachineDump, MachinePresent, Memory,
@@ -130,7 +139,7 @@ pub const SELECTOR: u32 = u32::from_be_bytes(*b"PULZ");
 /// one: the tool and the hypervisor are built together but need not be *run*
 /// together, and a mismatched pair must be refused at the call rather than
 /// misread afterwards.
-pub const VERSION: u16 = 16;
+pub const VERSION: u16 = 17;
 
 /// How the command word is divided.
 const CODE_BITS: u32 = u16::BITS;
@@ -301,6 +310,29 @@ impl Command {
     /// tool to save so the TPM resumes from it after a power cycle.
     pub const VTPM_NV_READ: Self = Self(23);
 
+    /// Removes one installed hardware-breakpoint kernel-function intercept by
+    /// address from [`KprobeRemove`] and writes the updated [`KprobeDump`] into
+    /// the caller's buffer.
+    pub const KPROBE_REMOVE: Self = Self(24);
+
+    /// Installs or updates an NPT execute-trap kernel-function detour from
+    /// [`DetourInstall`] and writes the resulting [`DetourDump`] into the
+    /// caller's buffer.
+    pub const DETOUR_INSTALL: Self = Self(25);
+
+    /// Removes one installed NPT execute-trap kernel-function detour by address
+    /// from [`DetourRemove`] and writes the updated [`DetourDump`] into the
+    /// caller's buffer.
+    pub const DETOUR_REMOVE: Self = Self(26);
+
+    /// Removes every installed NPT execute-trap detour and writes the cleared
+    /// [`DetourDump`] into the caller's buffer.
+    pub const DETOUR_CLEAR: Self = Self(27);
+
+    /// Snapshots all NPT execute-trap detour slots and counters into the
+    /// caller's [`DetourDump`] buffer.
+    pub const DETOUR_DUMP: Self = Self(28);
+
     /// The command a code names, or `None` for one this interface does not
     /// define.
     #[must_use]
@@ -330,6 +362,11 @@ impl Command {
             code if code == Self::KPROBE_DUMP.0 => Some(Self::KPROBE_DUMP),
             code if code == Self::LOG_DUMP.0 => Some(Self::LOG_DUMP),
             code if code == Self::VTPM_NV_READ.0 => Some(Self::VTPM_NV_READ),
+            code if code == Self::KPROBE_REMOVE.0 => Some(Self::KPROBE_REMOVE),
+            code if code == Self::DETOUR_INSTALL.0 => Some(Self::DETOUR_INSTALL),
+            code if code == Self::DETOUR_REMOVE.0 => Some(Self::DETOUR_REMOVE),
+            code if code == Self::DETOUR_CLEAR.0 => Some(Self::DETOUR_CLEAR),
+            code if code == Self::DETOUR_DUMP.0 => Some(Self::DETOUR_DUMP),
             _ => None,
         }
     }
@@ -358,7 +395,13 @@ impl Command {
     pub const fn takes_input(self) -> bool {
         matches!(
             self,
-            Self::XHCI_INJECT | Self::NTOS_INITIALIZE | Self::KPROBE_INSTALL | Self::LOG_DUMP
+            Self::XHCI_INJECT
+                | Self::NTOS_INITIALIZE
+                | Self::KPROBE_INSTALL
+                | Self::KPROBE_REMOVE
+                | Self::DETOUR_INSTALL
+                | Self::DETOUR_REMOVE
+                | Self::LOG_DUMP
         )
     }
 
@@ -370,6 +413,9 @@ impl Command {
             Self::XHCI_INJECT => InjectBlock::HEADER_BYTES as u64,
             Self::NTOS_INITIALIZE => size_of::<NtosLayout>() as u64,
             Self::KPROBE_INSTALL => size_of::<KprobeInstall>() as u64,
+            Self::KPROBE_REMOVE => size_of::<KprobeRemove>() as u64,
+            Self::DETOUR_INSTALL => size_of::<DetourInstall>() as u64,
+            Self::DETOUR_REMOVE => size_of::<DetourRemove>() as u64,
             Self::LOG_DUMP => size_of::<LogRequest>() as u64,
             _ => 0,
         }
@@ -400,12 +446,16 @@ impl Command {
             Self::NESTED_DUMP => size_of::<NestedDump>() as u64,
             Self::MACHINE_DUMP => size_of::<MachineDump>() as u64,
             Self::VTPM_DUMP => size_of::<VtpmDump>() as u64,
+            Self::VTPM_NV_READ => size_of::<VtpmNv>() as u64,
             Self::NTOS_INITIALIZE | Self::NTOS_TRACK | Self::NTOS_UNTRACK => {
                 size_of::<NtosTracking>() as u64
             }
             Self::NTOS_DUMP => size_of::<NtosDump>() as u64,
-            Self::KPROBE_INSTALL | Self::KPROBE_CLEAR | Self::KPROBE_DUMP => {
+            Self::KPROBE_INSTALL | Self::KPROBE_REMOVE | Self::KPROBE_CLEAR | Self::KPROBE_DUMP => {
                 size_of::<KprobeDump>() as u64
+            }
+            Self::DETOUR_INSTALL | Self::DETOUR_REMOVE | Self::DETOUR_CLEAR | Self::DETOUR_DUMP => {
+                size_of::<DetourDump>() as u64
             }
             Self::LOG_DUMP => size_of::<LogDump>() as u64,
             Self::READ_GPA
@@ -952,6 +1002,7 @@ mod tests {
             Command::NESTED_DUMP,
             Command::MACHINE_DUMP,
             Command::VTPM_DUMP,
+            Command::VTPM_NV_READ,
             Command::XHCI_ENUMERATE,
             Command::XHCI_DUMP,
             Command::NTOS_DUMP,
@@ -1023,7 +1074,7 @@ mod tests {
 
     #[test]
     fn a_code_this_interface_does_not_have_is_refused() {
-        let first_unknown = Command::VTPM_NV_READ.code() + 1;
+        let first_unknown = Command::DETOUR_DUMP.code() + 1;
         for code in [0, first_unknown, u16::MAX] {
             assert_eq!(
                 decode(word(SELECTOR, VERSION, code), buffer(0x1_0000, u64::MAX)),

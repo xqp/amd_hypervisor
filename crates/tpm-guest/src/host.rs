@@ -258,6 +258,11 @@ pub struct Response {
 }
 
 impl Response {
+    /// The complete response frame on the wire, header included.
+    pub fn raw(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// The response code, which is zero for success.
     pub fn code(&self) -> u32 {
         u32::from_be_bytes(self.bytes[6..10].try_into().expect("a header has a code"))

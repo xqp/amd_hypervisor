@@ -10,7 +10,7 @@
 use descriptors::Vector;
 use kprobe::{
     Cpu, DR7_RESET, DebugFrame, DebugOutcome, DrAccess, DrFault, DrWriteEffect, GuestMemory,
-    RFLAGS_RF,
+    RFLAGS_RF, RegisterMutation,
 };
 use memory::{GuestPhysical, Linear, NestedTables};
 use nested::Nested;
@@ -56,7 +56,12 @@ pub(crate) const fn dr_access(code: ExitCode) -> Option<(u8, bool)> {
 
 /// Arms or clears `#DB` and `MOV DR0..=DR7` intercepts on both L1 and nested L2
 /// control blocks before block selection.
-pub(crate) fn arm(vcpu: &mut Vcpu, nested: Option<&mut Nested>, state: &mut Cpu) {
+pub(crate) fn arm(
+    vcpu: &mut Vcpu,
+    nested: Option<&mut Nested>,
+    state: &mut Cpu,
+    detour_stepping: bool,
+) {
     let Some(plan) = state.plan() else {
         return;
     };
@@ -74,13 +79,14 @@ pub(crate) fn arm(vcpu: &mut Vcpu, nested: Option<&mut Nested>, state: &mut Cpu)
         let save = vcpu.primary_save();
         state.seed_guest_dr(live_dr, save.dr6, save.dr7);
     }
-    let keep_debug = nested.as_ref().is_some_and(|nested| {
-        !vcpu
-            .primary_control()
-            .interrupt_control
-            .virtual_gif_enable()
-            && !nested.gif(vcpu)
-    });
+    let keep_debug = detour_stepping
+        || nested.as_ref().is_some_and(|nested| {
+            !vcpu
+                .primary_control()
+                .interrupt_control
+                .virtual_gif_enable()
+                && !nested.gif(vcpu)
+        });
     vcpu.intercept_kprobe(plan.intercept, keep_debug);
     if let Some(nested) = nested {
         nested.intercept_kprobe(vcpu, plan.intercept, plan.dr7_mask, plan.l0_slots);
@@ -150,12 +156,23 @@ pub(crate) fn debug_exit(
         }
         DebugOutcome::Handled {
             new_dr6,
+            mutation,
             deliver_guest_db,
             ..
         } => {
             let save = vcpu.save_mut();
             save.dr6 = new_dr6;
-            save.rflags |= RFLAGS_RF;
+            match mutation {
+                RegisterMutation::Resume => save.rflags |= RFLAGS_RF,
+                RegisterMutation::Return { rax, rip, rsp } => {
+                    save.rax = rax;
+                    save.rip = rip;
+                    save.rsp = rsp;
+                }
+                RegisterMutation::Redirect { rip } => {
+                    save.rip = rip;
+                }
+            }
             vcpu.soil(CleanBits::DEBUG_REGISTERS);
             deliver_guest_db
         }

@@ -32,7 +32,16 @@ pub enum KprobeKind {
     /// Intercepts `DxgkEscape` / `NtGdiDdDDIEscape` to replace NVIDIA GPU UUIDs
     /// (`NV2080_CTRL_CMD_GPU_GET_GID_INFO` and inline `GPU-...` escapes) using
     /// the machine's seed.
+    /// Intercepts `D3DKMTEscape` (`dxgkrnl!DxgkEscape` / `NtGdiDdDDIEscape`)
+    /// to replace NVIDIA GPU UUIDs (`NV2080_CTRL_CMD_GPU_GET_GID_INFO` and
+    /// inline `GPU-...` escapes) using the machine's seed.
     NvidiaDxgkEscapeUuid = 2,
+    /// Skips the function completely, writing `param` into `RAX` and popping
+    /// the return address from `[RSP]` (`RSP += 8`).
+    Override = 3,
+    /// Redirects execution by setting `RIP` to the guest kernel handler at
+    /// `param`.
+    Redirect = 4,
 }
 
 impl KprobeKind {
@@ -48,9 +57,20 @@ impl KprobeKind {
         match bits {
             1 => Some(Self::CountOnly),
             2 => Some(Self::NvidiaDxgkEscapeUuid),
+            3 => Some(Self::Override),
+            4 => Some(Self::Redirect),
             _ => None,
         }
     }
+}
+
+/// Canonical 48-bit non-zero x86-64 virtual address check.
+const fn is_canonical_nonzero(address: u64) -> bool {
+    if address == 0 {
+        return false;
+    }
+    let top = address >> 47;
+    top == 0 || top == 0x1_FFFF
 }
 
 /// Input block for [`Command::KPROBE_INSTALL`](crate::Command::KPROBE_INSTALL).
@@ -63,19 +83,24 @@ pub struct KprobeInstall {
     pub kind: u32,
     /// Reserved for future flags; must be zero.
     pub flags: u32,
+    /// Action parameter: return value for [`KprobeKind::Override`], canonical
+    /// target VA for [`KprobeKind::Redirect`], or zero for other kinds.
+    pub param: u64,
 }
 
 impl KprobeInstall {
-    /// Validates that `address` is non-zero and canonical x86-64, `kind` is
-    /// known, and `flags` is zero.
+    /// Validates `address`, `kind`, `flags`, and `param`.
     #[must_use]
     pub const fn valid(&self) -> bool {
-        if self.flags != 0 || self.address == 0 || KprobeKind::from_bits(self.kind).is_none() {
+        if self.flags != 0 || !is_canonical_nonzero(self.address) {
             return false;
         }
-        // Canonical 48-bit check: top 17 bits must all match bit 47.
-        let top = self.address >> 47;
-        top == 0 || top == 0x1_FFFF
+        match KprobeKind::from_bits(self.kind) {
+            Some(KprobeKind::CountOnly | KprobeKind::NvidiaDxgkEscapeUuid) => self.param == 0,
+            Some(KprobeKind::Override) => true,
+            Some(KprobeKind::Redirect) => is_canonical_nonzero(self.param),
+            None => false,
+        }
     }
     /// Decodes a [`KprobeInstall`] from its native-endian wire bytes.
     #[must_use]
@@ -85,15 +110,45 @@ impl KprobeInstall {
         ]);
         let kind = u32::from_ne_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
         let flags = u32::from_ne_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        let param = u64::from_ne_bytes([
+            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        ]);
         Self {
             address,
             kind,
             flags,
+            param,
         }
     }
 }
 
 impl Wire for KprobeInstall {}
+
+/// Input block for [`Command::KPROBE_REMOVE`](crate::Command::KPROBE_REMOVE).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C, align(8))]
+pub struct KprobeRemove {
+    /// Canonical kernel virtual address of the hook to remove.
+    pub address: u64,
+}
+
+impl KprobeRemove {
+    /// Validates that `address` is non-zero and canonical x86-64.
+    #[must_use]
+    pub const fn valid(&self) -> bool {
+        is_canonical_nonzero(self.address)
+    }
+
+    /// Decodes a [`KprobeRemove`] from its native-endian wire bytes.
+    #[must_use]
+    pub const fn from_wire(bytes: &[u8; size_of::<Self>()]) -> Self {
+        Self {
+            address: u64::from_ne_bytes(*bytes),
+        }
+    }
+}
+
+impl Wire for KprobeRemove {}
 
 /// Telemetry and configuration for one persistent entry-breakpoint slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,13 +156,15 @@ impl Wire for KprobeInstall {}
 pub struct KprobeSlot {
     /// Target virtual address, or zero when the slot is unused.
     pub address: u64,
+    /// Action parameter (`Override` return value or `Redirect` target VA).
+    pub param: u64,
     /// [`KprobeKind`] discriminant, or zero when unused.
     pub kind: u32,
     /// Padding to keep eight-byte alignment explicit and zeroed.
     pub reserved: u32,
     /// Entry breakpoint hits observed on this slot.
     pub hits: u64,
-    /// Successful output-buffer rewrites performed on return.
+    /// Successful output-buffer rewrites or overrides/redirects performed.
     pub rewrites: u64,
     /// Failed reads/writes or parse errors observed on this slot.
     pub errors: u64,
@@ -119,6 +176,7 @@ impl KprobeSlot {
     pub const fn zeroed() -> Self {
         Self {
             address: 0,
+            param: 0,
             kind: 0,
             reserved: 0,
             hits: 0,
@@ -168,6 +226,7 @@ impl Dump for KprobeDump {
 }
 
 const _: () = {
-    assert!(size_of::<KprobeInstall>() == 16);
-    assert!(size_of::<KprobeSlot>() == 40);
+    assert!(size_of::<KprobeInstall>() == 24);
+    assert!(size_of::<KprobeRemove>() == 8);
+    assert!(size_of::<KprobeSlot>() == 48);
 };

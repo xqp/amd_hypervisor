@@ -28,6 +28,10 @@
 *.pdb
 *.log
 
+# Native build artifacts (e.g. the detektion probe's MASM/clang output).
+*.obj
+*.exe
+
 # Editor/IDE state.
 .vscode/
 .idea/

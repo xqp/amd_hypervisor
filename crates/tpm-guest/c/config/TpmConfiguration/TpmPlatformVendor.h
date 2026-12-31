@@ -18,6 +18,6 @@
 #define MAX_SVN         255
 
 // The TPM Type reported by TPM_PT_VENDOR_TPM_TYPE.
-#define TPM_TYPE        1
+#define TPM_TYPE        5
 
 #endif // _TPM_PLATFORM_VENDOR_H_

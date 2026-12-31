@@ -474,7 +474,12 @@ impl Npt {
         match verdict.kind {
             // Before the tables are touched at all, because an address inside
             // one of these faults on purpose and describing it is exactly what
-            // must not happen.
+            // must not happen. A stale non-fetch fault on an execute-only trap
+            // page is already satisfied by its present RW entry.
+            Kind::Interposed {
+                trap: Trap::Execute,
+                ..
+            } if !cause.instruction_fetch() => Ok(Outcome::Filled),
             Kind::Interposed { tag, .. } => Ok(Outcome::Interposed { tag }),
             // Nothing can describe an address the machine does not have, and
             // narrowing one into an address that exists would describe the
@@ -938,6 +943,35 @@ impl Npt {
                 self.tree.abandon(page.base())?;
             }
             Ok(Change::Loosened.and(self.coarsen(map, range)?))
+        })
+    }
+
+    /// Toggles execution permission on a single 4 KiB page protected with
+    /// [`Trap::Execute`].
+    ///
+    /// Setting `executable = true` temporarily clears `NX` so a processor can
+    /// single-step a non-hooked instruction on the page; setting
+    /// `executable = false` restores `NX = 1`. Pages not currently protected
+    /// with [`Trap::Execute`] are left untouched and return [`Change::None`].
+    ///
+    /// # Errors
+    ///
+    /// [`NptError::Map`] if `page` is not page-aligned, or
+    /// [`NptError::Unreachable`] if the window does not reach the tables.
+    pub fn set_execute(&self, page: PhysAddr, executable: bool) -> Result<Change, NptError> {
+        let range = Range::new(page, chunk::FRAME_SIZE)?;
+        self.exclusively(|map| {
+            if !matches!(
+                map.resolve(range.base()).kind,
+                Kind::Interposed {
+                    trap: Trap::Execute,
+                    ..
+                }
+            ) {
+                return Ok(Change::None);
+            }
+            let written = self.tree.set_execute(range.base(), executable)?;
+            Ok(owed(written, range))
         })
     }
 

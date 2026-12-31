@@ -249,10 +249,16 @@ impl BochsOverlay {
 
     /// Reads a 16-bit Bochs Dispi register from BAR2 MMIO if mapped.
     fn read_dispi(&self, index: u16) -> Option<u16> {
+        const BAR2_U16_WORDS: usize = 4096 / size_of::<u16>();
+
         let base = self.mmio_base?;
         let word_offset = DISPI_MMIO_BASE / 2 + usize::from(index);
-        // SAFETY: BAR2 is mapped for 4 KiB (`2048` `u16` words) and
-        // `0x280 + index` is well within that page.
+        if word_offset >= BAR2_U16_WORDS {
+            return None;
+        }
+        // SAFETY: BAR2 is mapped for 4 KiB (`BAR2_U16_WORDS` `u16` words),
+        // `base` is 2-byte aligned, and `word_offset < BAR2_U16_WORDS` was
+        // just verified above.
         Some(unsafe { base.as_ptr().add(word_offset).read_volatile() })
     }
 
@@ -291,16 +297,22 @@ impl BochsOverlay {
     /// Reads a 32-bit pixel from the contiguous shadow buffer at `word_index`.
     #[inline]
     fn read_shadow_u32(&self, word_index: usize) -> u32 {
-        // SAFETY: caller verified `word_index < self.shadow_words`, and
-        // `shadow_base` is page-aligned (4-byte aligned).
+        if word_index >= self.shadow_words {
+            return 0;
+        }
+        // SAFETY: `word_index < self.shadow_words` was just verified, and
+        // `shadow_base` is page-aligned (4-byte aligned) for `shadow_words` words.
         unsafe { self.shadow_base.as_ptr().add(word_index).read_volatile() }
     }
 
     /// Writes a 32-bit pixel to the real BAR0 VRAM at `word_index`.
     #[inline]
     fn write_vram_u32(&self, word_index: usize, value: u32) {
-        // SAFETY: caller verified `word_index < self.vram_words`, and
-        // `vram_base` is page-aligned (4-byte aligned).
+        if word_index >= self.vram_words {
+            return;
+        }
+        // SAFETY: `word_index < self.vram_words` was just verified, and
+        // `vram_base` is page-aligned (4-byte aligned) for `vram_words` words.
         unsafe {
             self.vram_base
                 .as_ptr()

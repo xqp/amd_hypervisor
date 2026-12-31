@@ -13,6 +13,8 @@
 #include <platform_interface/platform_to_tpm_interface.h>
 
 #include "PlatformInternal.h"
+#include "PulzarEkCert.h"
+#include "PulzarEps.h"
 
 TpmPlatformSources PlatformSources;
 
@@ -24,6 +26,178 @@ PlatformJump PlatformFailure;
 // The TPM2_Startup(TPM_SU_CLEAR) command, as bytes.
 static unsigned char s_startupClear[] = {0x80, 0x01, 0x00, 0x00, 0x00, 0x0C,
                                          0x00, 0x00, 0x01, 0x44, 0x00, 0x00};
+
+// Returns non-zero when a TPM response buffer holds TPM_RC_SUCCESS.
+static int ResponseOk(const unsigned char* response, uint32_t size)
+{
+    return size >= 10 && !g_inFailureMode && response[6] == 0 && response[7] == 0
+           && response[8] == 0 && response[9] == 0;
+}
+
+// Creates the standard TCG ECC NIST P-256 Endorsement Key (EK Credential
+// Profile L-2) from the endorsement hierarchy and persists it at 0x81010002.
+static int ProvisionEccEk(void)
+{
+    // TPM2_CreatePrimary(TPM_RH_ENDORSEMENT, TCG L-2 ECC NIST P-256 EK).
+    unsigned char createPrimary[] = {
+        // Header: TPM_ST_SESSIONS, size = 163 (0xA3), TPM_CC_CreatePrimary
+        0x80, 0x02, 0x00, 0x00, 0x00, 0xA3, 0x00, 0x00, 0x01, 0x31,
+        // primaryHandle = TPM_RH_ENDORSEMENT
+        0x40, 0x00, 0x00, 0x0B,
+        // authArea: size = 9, TPM_RS_PW, empty nonce/attrs/hmac
+        0x00, 0x00, 0x00, 0x09, 0x40, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00,
+        // inSensitive (empty)
+        0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
+        // inPublic: size = 122 (0x7A)
+        0x00, 0x7A,
+        // type = TPM_ALG_ECC (0x0023), nameAlg = TPM_ALG_SHA256 (0x000B)
+        0x00, 0x23, 0x00, 0x0B,
+        // objectAttributes = fixedTPM|fixedParent|sensitiveDataOrigin|adminWithPolicy|restricted|decrypt
+        0x00, 0x03, 0x00, 0xB2,
+        // authPolicy = TCG PolicyA (32 bytes)
+        0x00, 0x20,
+        0x83, 0x71, 0x97, 0x67, 0x44, 0x84, 0xB3, 0xF8,
+        0x1A, 0x90, 0xCC, 0x8D, 0x46, 0xA5, 0xD7, 0x24,
+        0xFD, 0x52, 0xD7, 0x6E, 0x06, 0x52, 0x0B, 0x64,
+        0xF2, 0xA1, 0xDA, 0x1B, 0x33, 0x14, 0x69, 0xAA,
+        // parameters: AES-128-CFB, scheme=NULL, curve=NIST_P256, kdf=NULL
+        0x00, 0x06, 0x00, 0x80, 0x00, 0x43, 0x00, 0x10, 0x00, 0x03, 0x00, 0x10,
+        // unique.ecc.x = 32 zero bytes
+        0x00, 0x20,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        // unique.ecc.y = 32 zero bytes
+        0x00, 0x20,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        // outsideInfo (empty), creationPCR (count = 0)
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    unsigned char  response[512];
+    unsigned char* responseBuffer = response;
+    uint32_t       responseSize   = sizeof(response);
+    //
+    TpmPlatformExecute(sizeof(createPrimary), createPrimary, &responseSize, &responseBuffer);
+    if(!ResponseOk(responseBuffer, responseSize) || responseSize < 14)
+        return FALSE;
+
+    // TPM2_EvictControl(TPM_RH_OWNER, ekHandle, 0x81010002).
+    unsigned char evictControl[] = {
+        0x80, 0x02, 0x00, 0x00, 0x00, 0x23, 0x00, 0x00, 0x01, 0x20,
+        0x40, 0x00, 0x00, 0x01,
+        responseBuffer[10], responseBuffer[11], responseBuffer[12], responseBuffer[13],
+        0x00, 0x00, 0x00, 0x09, 0x40, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x81, 0x01, 0x00, 0x02};
+    unsigned char flushContext[] = {
+        0x80, 0x01, 0x00, 0x00, 0x00, 0x0E, 0x00, 0x00, 0x01, 0x65,
+        responseBuffer[10], responseBuffer[11], responseBuffer[12], responseBuffer[13]};
+
+    responseBuffer = response;
+    responseSize   = sizeof(response);
+    TpmPlatformExecute(sizeof(evictControl), evictControl, &responseSize, &responseBuffer);
+    if(!ResponseOk(responseBuffer, responseSize))
+        return FALSE;
+
+    responseBuffer = response;
+    responseSize   = sizeof(response);
+    TpmPlatformExecute(sizeof(flushContext), flushContext, &responseSize, &responseBuffer);
+    return ResponseOk(responseBuffer, responseSize);
+}
+
+#if PULZAR_EK_CERT_PRESENT
+// Defines NV index 0x01C0000A (TPM_NV_INDEX_ECC_P256_EKCERT) and writes the
+// embedded DER EK certificate in <= 512-byte chunks.
+static int ProvisionEccEkCert(void)
+{
+    uint32_t       certLen = (uint32_t)sizeof(PULZAR_EK_CERT);
+    unsigned char  defineSpace[] = {
+        // Header: TPM_ST_SESSIONS, size = 45 (0x2D), TPM_CC_NV_DefineSpace
+        0x80, 0x02, 0x00, 0x00, 0x00, 0x2D, 0x00, 0x00, 0x01, 0x2A,
+        // authHandle = TPM_RH_OWNER
+        0x40, 0x00, 0x00, 0x01,
+        // authArea: size = 9, TPM_RS_PW, empty nonce/attrs/hmac
+        0x00, 0x00, 0x00, 0x09, 0x40, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00,
+        // auth (empty)
+        0x00, 0x00,
+        // publicInfo: size = 14 (0x0E)
+        0x00, 0x0E,
+        // nvIndex = 0x01C0000A (ECC NIST P-256 EK cert)
+        0x01, 0xC0, 0x00, 0x0A,
+        // nameAlg = TPM_ALG_SHA256
+        0x00, 0x0B,
+        // attributes = OWNERWRITE | PPREAD | OWNERREAD | AUTHREAD
+        0x00, 0x07, 0x00, 0x02,
+        // authPolicy (empty)
+        0x00, 0x00,
+        // dataSize
+        (unsigned char)(certLen >> 8), (unsigned char)(certLen & 0xFFu)};
+    unsigned char  response[64];
+    unsigned char* responseBuffer = response;
+    uint32_t       responseSize   = sizeof(response);
+    //
+    TpmPlatformExecute(sizeof(defineSpace), defineSpace, &responseSize, &responseBuffer);
+    if(!ResponseOk(responseBuffer, responseSize))
+        return FALSE;
+
+    for(uint32_t offset = 0; offset < certLen;)
+    {
+        uint32_t      chunk = certLen - offset;
+        unsigned char writeCmd[35 + 512];
+        uint32_t      total;
+        //
+        if(chunk > 512u)
+            chunk = 512u;
+        total = 35u + chunk;
+        writeCmd[0]  = 0x80;
+        writeCmd[1]  = 0x02;
+        writeCmd[2]  = (unsigned char)(total >> 24);
+        writeCmd[3]  = (unsigned char)(total >> 16);
+        writeCmd[4]  = (unsigned char)(total >> 8);
+        writeCmd[5]  = (unsigned char)(total & 0xFFu);
+        writeCmd[6]  = 0x00;
+        writeCmd[7]  = 0x00;
+        writeCmd[8]  = 0x01;
+        writeCmd[9]  = 0x37;  // TPM_CC_NV_Write
+        writeCmd[10] = 0x40;
+        writeCmd[11] = 0x00;
+        writeCmd[12] = 0x00;
+        writeCmd[13] = 0x01;  // TPM_RH_OWNER
+        writeCmd[14] = 0x01;
+        writeCmd[15] = 0xC0;
+        writeCmd[16] = 0x00;
+        writeCmd[17] = 0x0A;  // nvIndex
+        writeCmd[18] = 0x00;
+        writeCmd[19] = 0x00;
+        writeCmd[20] = 0x00;
+        writeCmd[21] = 0x09;  // authSize
+        writeCmd[22] = 0x40;
+        writeCmd[23] = 0x00;
+        writeCmd[24] = 0x00;
+        writeCmd[25] = 0x09;  // TPM_RS_PW
+        writeCmd[26] = 0x00;
+        writeCmd[27] = 0x00;
+        writeCmd[28] = 0x00;
+        writeCmd[29] = 0x00;
+        writeCmd[30] = 0x00;
+        writeCmd[31] = (unsigned char)(chunk >> 8);
+        writeCmd[32] = (unsigned char)(chunk & 0xFFu);
+        memcpy(writeCmd + 33, PULZAR_EK_CERT + offset, chunk);
+        writeCmd[33 + chunk] = (unsigned char)(offset >> 8);
+        writeCmd[34 + chunk] = (unsigned char)(offset & 0xFFu);
+
+        responseBuffer = response;
+        responseSize   = sizeof(response);
+        TpmPlatformExecute(total, writeCmd, &responseSize, &responseBuffer);
+        if(!ResponseOk(responseBuffer, responseSize))
+            return FALSE;
+        offset += chunk;
+    }
+    return TRUE;
+}
+#endif
 
 //*** TpmPlatformConfigure()
 // Chooses where the TPM's time and entropy come from, and its cancel flag.
@@ -70,17 +244,30 @@ TpmPlatformStatus TpmPlatformPowerOn(void)
         return resuming ? TPM_PLATFORM_NOT_INITIALIZED : TPM_PLATFORM_NOT_MANUFACTURED;
     // A TPM resuming takes its state up from the block as _TPM_Init() reads it,
     // and must not be manufactured, which would write a fresh block over it.
-    if(!resuming && TPM_Manufacture(MANUF_FIRST_TIME) != MANUF_OK)
-        return TPM_PLATFORM_NOT_MANUFACTURED;
+    if(!resuming)
+    {
+        if(TPM_Manufacture(MANUF_FIRST_TIME) != MANUF_OK)
+            return TPM_PLATFORM_NOT_MANUFACTURED;
+        // Replace the manufactured endorsement primary seed with the build-time
+        // seed derived from pulzar's serial_seed() so the ECC EK is identical
+        // across boots even without a restored NV block.
+        _Static_assert(sizeof(gp.EPSeed.t.buffer) == sizeof(PULZAR_EPS), "EPSeed size");
+        gp.EPSeed.t.size = sizeof(gp.EPSeed.t.buffer);
+        memcpy(gp.EPSeed.t.buffer, PULZAR_EPS, sizeof(PULZAR_EPS));
+        NV_SYNC_PERSISTENT(EPSeed);
+    }
     _TPM_Init();
     if(g_inFailureMode)
         return TPM_PLATFORM_NOT_INITIALIZED;
     TpmPlatformExecute(sizeof(s_startupClear), s_startupClear, &responseSize, &responseBuffer);
-    // The response to a command that succeeds has the code TPM_RC_SUCCESS, which
-    // is zero, in bytes six to nine.
-    if(responseSize < 10 || g_inFailureMode || responseBuffer[6] != 0
-       || responseBuffer[7] != 0 || responseBuffer[8] != 0 || responseBuffer[9] != 0)
+    if(!ResponseOk(responseBuffer, responseSize))
         return TPM_PLATFORM_NOT_STARTED;
+    if(!resuming && !ProvisionEccEk())
+        return TPM_PLATFORM_NOT_STARTED;
+#if PULZAR_EK_CERT_PRESENT
+    if(!resuming && !ProvisionEccEkCert())
+        return TPM_PLATFORM_NOT_STARTED;
+#endif
     return TPM_PLATFORM_RUNNING;
 }
 

@@ -1,0 +1,21 @@
+[package]
+name = "vgk-platform-security-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Host-library reconstruction of the Riot Vanguard (vgk_rm.sys) platform-security certificate/TPM core: TPM 2.0 wire format, EK/AIK certificate validation, AIK CA root pinning, PCR readers, emulator fingerprinting and VAN-68 severity classification. Ports the no33l/vgk-platform-security C++ reference to Rust with near-identical interfaces and the same pinned certificates."
+license = "MIT"
+publish = false
+
+# Dependency-light by design: the certificate/TPM core is pure logic plus a
+# small pure-Rust SHA-1/SHA-256, so it builds and unit-tests anywhere the Rust
+# toolchain exists -- no WSL, no QEMU, no physical TPM, no Windows SDK. The
+# Windows-kernel primitives of the original (BCrypt, Zw*, MSR, spinlocks) live
+# behind the `platform` module and are swapped for host equivalents.
+
+[lib]
+name = "vgk_platform_security"
+path = "src/lib.rs"
+
+[dependencies]
+
+[dev-dependencies]

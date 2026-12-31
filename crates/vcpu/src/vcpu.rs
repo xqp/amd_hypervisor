@@ -778,6 +778,25 @@ impl Vcpu {
         }
     }
 
+    /// Arms or clears `#DB` (exception vector 1) interception on the primary
+    /// control block without touching `MOV DR` intercepts.
+    pub fn intercept_debug(&mut self, intercepted: bool) {
+        const DEBUG_EXCEPTION_BIT: u32 = 1 << 1;
+
+        let control = self.primary_control_mut();
+        let exc_before = control.intercept_exceptions;
+        let bits = if intercepted {
+            exc_before.bits() | DEBUG_EXCEPTION_BIT
+        } else {
+            exc_before.bits() & !DEBUG_EXCEPTION_BIT
+        };
+        let exc = svm::intercept::ExceptionIntercepts::from_bits(bits);
+        if exc != exc_before {
+            control.intercept_exceptions = exc;
+            self.soil_block(BlockId::Primary, CleanBits::INTERCEPTS);
+        }
+    }
+
     /// Marks the groups of the selected control block that have just been
     /// edited, so the next entry into it makes the processor read them again.
     ///

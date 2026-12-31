@@ -25,9 +25,9 @@
 use core::arch::asm;
 
 use crate::{
-    ApicDump, Arguments, Command, Dump, InjectBlock, InjectResult, KprobeDump, KprobeInstall,
-    LogDump, LogRequest, MachineDump, NestedDump, NtosDump, NtosLayout, NtosTracking, Status,
-    VtpmDump, VtpmNv, XhciDump, XhciList,
+    ApicDump, Arguments, Command, DetourDump, DetourInstall, DetourRemove, Dump, InjectBlock,
+    InjectResult, KprobeDump, KprobeInstall, KprobeRemove, LogDump, LogRequest, MachineDump,
+    NestedDump, NtosDump, NtosLayout, NtosTracking, Status, VtpmDump, VtpmNv, XhciDump, XhciList,
 };
 
 /// Asks for everything the calling processor's interrupt controllers hold.
@@ -216,6 +216,20 @@ pub fn kprobe_install(spec: &KprobeInstall, into: &mut KprobeDump) -> Answer {
     unsafe { issue(Command::KPROBE_INSTALL, arguments) }
 }
 
+/// Removes one installed kernel-function hardware breakpoint by address and
+/// writes the updated slot snapshot into `into`.
+pub fn kprobe_remove(spec: &KprobeRemove, into: &mut KprobeDump) -> Answer {
+    let arguments = Arguments::with_input(
+        core::ptr::from_mut(into) as u64,
+        size_of::<KprobeDump>() as u64,
+        core::ptr::from_ref(spec) as u64,
+        size_of::<KprobeRemove>() as u64,
+    );
+    // SAFETY: `into` and `spec` are live borrows for the whole hypercall,
+    // properly aligned, and both types implement `Wire` with no padding.
+    unsafe { issue(Command::KPROBE_REMOVE, arguments) }
+}
+
 /// Removes all installed kernel-function hardware breakpoints and writes the
 /// cleared snapshot into `into`.
 pub fn kprobe_clear(into: &mut KprobeDump) -> Answer {
@@ -225,6 +239,45 @@ pub fn kprobe_clear(into: &mut KprobeDump) -> Answer {
 /// Snapshots all kernel-function hardware breakpoints and counters into `into`.
 pub fn kprobe_dump(into: &mut KprobeDump) -> Answer {
     copy_out(Command::KPROBE_DUMP, into)
+}
+
+/// Installs or updates an NPT execute-trap kernel-function detour and writes
+/// the updated slot snapshot into `into`.
+pub fn detour_install(spec: &DetourInstall, into: &mut DetourDump) -> Answer {
+    let arguments = Arguments::with_input(
+        core::ptr::from_mut(into) as u64,
+        size_of::<DetourDump>() as u64,
+        core::ptr::from_ref(spec) as u64,
+        size_of::<DetourInstall>() as u64,
+    );
+    // SAFETY: `into` and `spec` are live borrows for the whole hypercall,
+    // properly aligned, and both types implement `Wire` with no padding.
+    unsafe { issue(Command::DETOUR_INSTALL, arguments) }
+}
+
+/// Removes one installed NPT execute-trap detour by address and writes the
+/// updated slot snapshot into `into`.
+pub fn detour_remove(spec: &DetourRemove, into: &mut DetourDump) -> Answer {
+    let arguments = Arguments::with_input(
+        core::ptr::from_mut(into) as u64,
+        size_of::<DetourDump>() as u64,
+        core::ptr::from_ref(spec) as u64,
+        size_of::<DetourRemove>() as u64,
+    );
+    // SAFETY: `into` and `spec` are live borrows for the whole hypercall,
+    // properly aligned, and both types implement `Wire` with no padding.
+    unsafe { issue(Command::DETOUR_REMOVE, arguments) }
+}
+
+/// Removes all installed NPT execute-trap detours and writes the cleared
+/// snapshot into `into`.
+pub fn detour_clear(into: &mut DetourDump) -> Answer {
+    copy_out(Command::DETOUR_CLEAR, into)
+}
+
+/// Snapshots all NPT execute-trap detours and counters into `into`.
+pub fn detour_dump(into: &mut DetourDump) -> Answer {
+    copy_out(Command::DETOUR_DUMP, into)
 }
 
 /// Snapshots the hypervisor's in-memory log ring buffer into `into`, returning

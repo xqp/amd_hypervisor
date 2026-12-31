@@ -277,6 +277,12 @@ const fn permitted(kind: Kind) -> Option<Access> {
         Kind::Interposed {
             trap: Trap::Writes, ..
         } => Access::all().difference(Access::WRITE),
+        // Readable and writable at full speed; only instruction fetches fault
+        // (`NX = 1`), leaving guest code bytes untouched.
+        Kind::Interposed {
+            trap: Trap::Execute,
+            ..
+        } => Access::all().difference(Access::EXECUTE),
         // Not described at all. No present entry has a bit that denies a read,
         // so this is the only encoding that faults on one — and an address the
         // machine does not have must never be described as one it does.
@@ -407,7 +413,7 @@ const OPEN: Kind = Kind::Ram {
 
 /// Every kind of run an entry can describe, which is what the assertions below
 /// and the tests quantify over.
-const KINDS: [Kind; 9] = [
+const KINDS: [Kind; 10] = [
     OPEN,
     Kind::Shadow,
     Kind::Exposed {
@@ -423,6 +429,10 @@ const KINDS: [Kind; 9] = [
     Kind::Interposed {
         tag: NAMED,
         trap: Trap::Writes,
+    },
+    Kind::Interposed {
+        tag: NAMED,
+        trap: Trap::Execute,
     },
     Kind::Interposed {
         tag: NAMED,
@@ -653,6 +663,13 @@ mod tests {
                     trap: Trap::Writes,
                 },
                 Some((false, true)),
+            ),
+            (
+                Kind::Interposed {
+                    tag: NAMED,
+                    trap: Trap::Execute,
+                },
+                Some((true, false)),
             ),
             (
                 Kind::Interposed {

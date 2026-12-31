@@ -61,7 +61,7 @@ use npt::{
         Chain, ComposedLeaf, Composer, Fill, Held, Installed, RootKey, RootRef, Shadowed, Written,
     },
 };
-use paging::AddressSpace;
+use paging::{AddressSpace, chunk};
 use spin::{Once, RwLock};
 use svm::{
     exit::NestedPageFault,
@@ -307,6 +307,49 @@ impl Partition {
     /// change replaced.
     pub fn barrier(&self, change: Change) -> Result<(), PartitionError> {
         Ok(self.npt.barrier(change)?)
+    }
+
+    /// Marks one 4 KiB guest physical page non-executable (`NX = 1`) while
+    /// keeping reads and writes native, for execute-trap function detours.
+    ///
+    /// Returns the assigned region tag and the [`Change`] the caller must hand
+    /// to [`Partition::barrier`] after dropping the address space lock.
+    ///
+    /// # Errors
+    ///
+    /// [`PartitionError::Npt`] if `page` is unaligned, already claimed by
+    /// another region, or cannot be split into 4 KiB entries.
+    pub fn protect_execute(
+        &self,
+        space: &mut AddressSpace,
+        page: PhysAddr,
+    ) -> Result<(RegionTag, Change), PartitionError> {
+        Ok(self
+            .npt
+            .protect(space.frames(), page, chunk::FRAME_SIZE, npt::Trap::Execute)?)
+    }
+
+    /// Releases an execute-trap 4 KiB page installed with
+    /// [`Partition::protect_execute`], restoring normal executable RAM.
+    ///
+    /// # Errors
+    ///
+    /// [`PartitionError::Npt`] if `page` is not a live protected page or the
+    /// tables cannot be updated.
+    pub fn release_execute(&self, page: PhysAddr) -> Result<Change, PartitionError> {
+        Ok(self.npt.release(page, chunk::FRAME_SIZE)?)
+    }
+
+    /// Temporarily allows or re-denies execution on a 4 KiB page protected
+    /// with [`Partition::protect_execute`] (for single-stepping non-hooked
+    /// instructions on the same page).
+    ///
+    /// # Errors
+    ///
+    /// [`PartitionError::Npt`] if `page` is unaligned or the tables cannot be
+    /// walked.
+    pub fn set_execute(&self, page: PhysAddr, executable: bool) -> Result<Change, PartitionError> {
+        Ok(self.npt.set_execute(page, executable)?)
     }
 
     /// Stops trapping a region that [`Partition::interpose`] recorded, giving

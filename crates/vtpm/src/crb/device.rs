@@ -344,14 +344,19 @@ impl Device {
                     Named(code)
                 );
             } else {
-                let sequence = mailbox.execute(
-                    |room| {
-                        let length = self.command(room);
-                        code = code_of(room);
-                        length
-                    },
-                    self.target,
-                );
+                // SAFETY: the CRB device holds the command lock and no command
+                // is in flight while posting the new request to the stopped
+                // enclave.
+                let sequence = unsafe {
+                    mailbox.execute(
+                        |room| {
+                            let length = self.command(room);
+                            code = code_of(room);
+                            length
+                        },
+                        self.target,
+                    )
+                };
                 self.counts.started(now, code);
                 debug!("vtpm: command {} in", Named(code));
                 state.flight = Some(sequence);

@@ -11,7 +11,12 @@ links = "tpm_guest"
 
 [build-dependencies]
 cc = { workspace = true }
+config = { workspace = true }
 object = { workspace = true }
+spoof = { workspace = true }
+
+[dev-dependencies]
+vgk-platform-security-rs = { workspace = true }
 
 [lints]
 workspace = true
