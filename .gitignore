@@ -44,3 +44,7 @@ Thumbs.db
 .directory
 .tmp
 .empryo
+
+# QEMU runtime artifacts.
+OVMF_VARS.fd
+OVMF_CODE.fd
