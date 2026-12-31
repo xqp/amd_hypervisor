@@ -27,10 +27,10 @@
 #define TPM_SPEC_DAY_OF_YEAR (25)
 #define MAX_VENDOR_PROPERTY  (1)
 
-#define PLATFORM_FAMILY      (0)
+#define PLATFORM_FAMILY      (0x322E3000)
 #define PLATFORM_LEVEL       (0)
-#define PLATFORM_VERSION     (0)
-#define PLATFORM_YEAR        (0)
-#define PLATFORM_DAY_OF_YEAR (0)
+#define PLATFORM_VERSION     (261)
+#define PLATFORM_YEAR        (2021)
+#define PLATFORM_DAY_OF_YEAR (28)
 
 #endif
